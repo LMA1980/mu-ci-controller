@@ -671,11 +671,26 @@ pub async fn get_queue(headers: HeaderMap, State(state): State<Arc<AppState>>) -
     json_response(StatusCode::OK, serde_json::to_value(snap).unwrap())
 }
 
-pub async fn get_cluster_nodes(headers: HeaderMap, State(state): State<Arc<AppState>>) -> Response {
-    if let Some(denied) = check_public_read_gate(&state, &headers, "ci:nodes.read") {
-        return denied;
+fn is_verified_mtls_peer(state: &AppState, extensions: &axum::http::Extensions) -> bool {
+    extensions
+        .get::<crate::tls::VerifiedMtlsClient>()
+        .is_some_and(|client| {
+            crate::tls::is_mtls_san_allowed(&client.sans, &state.config.mtls_allowed_sans)
+        })
+}
+
+pub async fn get_cluster_nodes(
+    extensions: axum::http::Extensions,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let verified_mtls = is_verified_mtls_peer(&state, &extensions);
+    if !verified_mtls {
+        if let Some(denied) = check_public_read_gate(&state, &headers, "ci:nodes.read") {
+            return denied;
+        }
     }
-    let unredacted = has_ci_unredacted_read(&state, &headers, None);
+    let unredacted = verified_mtls || has_ci_unredacted_read(&state, &headers, None);
     let mut nodes = state.cluster.list_nodes_view().await;
     if !unredacted {
         for node in &mut nodes {
@@ -686,13 +701,17 @@ pub async fn get_cluster_nodes(headers: HeaderMap, State(state): State<Arc<AppSt
 }
 
 pub async fn get_cluster_status(
+    extensions: axum::http::Extensions,
     headers: HeaderMap,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    if let Some(denied) = check_public_read_gate(&state, &headers, "ci:nodes.read") {
-        return denied;
+    let verified_mtls = is_verified_mtls_peer(&state, &extensions);
+    if !verified_mtls {
+        if let Some(denied) = check_public_read_gate(&state, &headers, "ci:nodes.read") {
+            return denied;
+        }
     }
-    let unredacted = has_ci_unredacted_read(&state, &headers, None);
+    let unredacted = verified_mtls || has_ci_unredacted_read(&state, &headers, None);
     let mut nodes = state.cluster.list_nodes_view().await;
     let online_nodes = nodes.iter().filter(|n| n.is_online).count();
     let snap = state.job_store.queue_snapshot().await;
@@ -2372,5 +2391,202 @@ mod tests {
                 "GET {denied_get} must be rejected for RO token"
             );
         }
+    }
+
+    #[test]
+    fn test_is_verified_mtls_peer_checks_allowed_sans() {
+        let config = Config {
+            mtls_allowed_sans: vec![".cluster.internal".to_string()],
+            ..Config::default()
+        };
+        let (tx, _rx) = mpsc::channel(4);
+        let (log_broadcaster, _) = broadcast::channel(4);
+        let state = AppState {
+            config,
+            job_store: JobStore::new(4, None),
+            cluster: ClusterRegistry::new(),
+            tx,
+            log_broadcaster,
+            console: ConsoleState::default(),
+        };
+
+        let empty_ext = axum::http::Extensions::new();
+        assert!(!is_verified_mtls_peer(&state, &empty_ext));
+
+        let mut untrusted_ext = axum::http::Extensions::new();
+        untrusted_ext.insert(crate::tls::VerifiedMtlsClient {
+            sans: vec!["untrusted.example.invalid".to_string()],
+        });
+        assert!(!is_verified_mtls_peer(&state, &untrusted_ext));
+
+        let mut trusted_ext = axum::http::Extensions::new();
+        trusted_ext.insert(crate::tls::VerifiedMtlsClient {
+            sans: vec!["cd-controller.cluster.internal".to_string()],
+        });
+        assert!(is_verified_mtls_peer(&state, &trusted_ext));
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn test_cluster_nodes_and_status_mtls_peer_bypasses_redaction_and_lockdown() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config = Config {
+            bind_addr: "127.0.0.1:0".to_string(),
+            workspace_dir: tmp.path().to_path_buf(),
+            node_id: "control-plane.corp.internal".to_string(),
+            mtls_allowed_sans: vec![".cluster.internal".to_string()],
+            ..Config::default()
+        };
+        let job_store = JobStore::new(10, Some(tmp.path()));
+        let cluster = ClusterRegistry::new();
+        let (w_tx, _w_rx) = mpsc::channel(8);
+        cluster
+            .register(
+                mu_ci_ipc::WorkerRegistration {
+                    node_id: "worker-alpha.corp.internal".to_string(),
+                    arch: "x86_64".to_string(),
+                    tags: vec![
+                        "x86_64".to_string(),
+                        "worker-alpha.corp.internal".to_string(),
+                    ],
+                    max_slots: 1,
+                    ram_total_mb: 32_768,
+                    btrfs_enabled: true,
+                    toolchains: vec!["system".to_string()],
+                    rust_semver: None,
+                },
+                w_tx,
+            )
+            .await;
+
+        let (tx, _rx) = mpsc::channel(16);
+        let (log_broadcaster, _) = broadcast::channel(64);
+        let state = Arc::new(AppState {
+            config,
+            job_store,
+            cluster,
+            tx,
+            log_broadcaster,
+            console: ConsoleState::default(),
+        });
+
+        let app = create_router(state.clone());
+
+        // 1. Plain HTTP without ci:unredacted.read receives sanitized node IDs/controller ID.
+        let plain_nodes = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cluster/nodes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plain_nodes.status(), StatusCode::OK);
+        let plain_bytes = axum::body::to_bytes(plain_nodes.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let plain_json: serde_json::Value = serde_json::from_slice(&plain_bytes).unwrap();
+        assert_eq!(plain_json[0]["node_id"], "worker-alpha.example.invalid");
+
+        // 2. Unallowlisted mTLS SAN still receives sanitized node IDs.
+        let mut untrusted_req = Request::builder()
+            .uri("/api/cluster/nodes")
+            .body(Body::empty())
+            .unwrap();
+        untrusted_req
+            .extensions_mut()
+            .insert(crate::tls::VerifiedMtlsClient {
+                sans: vec!["external.example.invalid".to_string()],
+            });
+        let untrusted_resp = app.clone().oneshot(untrusted_req).await.unwrap();
+        assert_eq!(untrusted_resp.status(), StatusCode::OK);
+        let untrusted_bytes = axum::body::to_bytes(untrusted_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let untrusted_json: serde_json::Value = serde_json::from_slice(&untrusted_bytes).unwrap();
+        assert_eq!(untrusted_json[0]["node_id"], "worker-alpha.example.invalid");
+
+        // 3. Enable anonymous_lockdown: plain HTTP & unallowlisted SAN are blocked (401),
+        //    while an allowlisted VerifiedMtlsClient still gets unredacted canonical node IDs.
+        let locked = state.job_store.mutate_platform_auth(|st| {
+            let empty = std::collections::BTreeSet::new();
+            st.role_folio_index
+                .set_anonymous_folios(empty, &st.folio_catalog)
+                .is_ok()
+        });
+        assert_eq!(locked, Some(true));
+
+        let locked_plain = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cluster/nodes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(locked_plain.status(), StatusCode::UNAUTHORIZED);
+
+        let mut locked_untrusted = Request::builder()
+            .uri("/api/cluster/nodes")
+            .body(Body::empty())
+            .unwrap();
+        locked_untrusted
+            .extensions_mut()
+            .insert(crate::tls::VerifiedMtlsClient {
+                sans: vec!["external.example.invalid".to_string()],
+            });
+        let locked_untrusted_resp = app.clone().oneshot(locked_untrusted).await.unwrap();
+        assert_eq!(locked_untrusted_resp.status(), StatusCode::UNAUTHORIZED);
+
+        let mut trusted_nodes_req = Request::builder()
+            .uri("/api/cluster/nodes")
+            .body(Body::empty())
+            .unwrap();
+        trusted_nodes_req
+            .extensions_mut()
+            .insert(crate::tls::VerifiedMtlsClient {
+                sans: vec!["cd-controller.cluster.internal".to_string()],
+            });
+        let trusted_nodes_resp = app.clone().oneshot(trusted_nodes_req).await.unwrap();
+        assert_eq!(trusted_nodes_resp.status(), StatusCode::OK);
+        let trusted_nodes_bytes = axum::body::to_bytes(trusted_nodes_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let trusted_nodes_json: serde_json::Value =
+            serde_json::from_slice(&trusted_nodes_bytes).unwrap();
+        assert_eq!(
+            trusted_nodes_json[0]["node_id"],
+            "worker-alpha.corp.internal"
+        );
+
+        let mut trusted_status_req = Request::builder()
+            .uri("/api/cluster/status")
+            .body(Body::empty())
+            .unwrap();
+        trusted_status_req
+            .extensions_mut()
+            .insert(crate::tls::VerifiedMtlsClient {
+                sans: vec!["cd-controller.cluster.internal".to_string()],
+            });
+        let trusted_status_resp = app.oneshot(trusted_status_req).await.unwrap();
+        assert_eq!(trusted_status_resp.status(), StatusCode::OK);
+        let trusted_status_bytes =
+            axum::body::to_bytes(trusted_status_resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+        let trusted_status_json: serde_json::Value =
+            serde_json::from_slice(&trusted_status_bytes).unwrap();
+        assert_eq!(
+            trusted_status_json["controller_id"],
+            "control-plane.corp.internal"
+        );
+        assert_eq!(
+            trusted_status_json["nodes"][0]["node_id"],
+            "worker-alpha.corp.internal"
+        );
     }
 }
