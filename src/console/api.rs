@@ -266,6 +266,14 @@ pub struct JobBrief {
     pub stage: Option<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn dt_ms(dt: DateTime<Utc>) -> u64 {
+    u64::try_from(dt.timestamp_millis().max(0)).unwrap_or(0)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TopologyBranch {
     #[serde(rename = "ref")]
@@ -276,6 +284,12 @@ pub struct TopologyBranch {
     pub pr_number: Option<u32>,
     pub head_sha: Option<String>,
     pub last_job: Option<JobBrief>,
+    #[serde(default = "default_true")]
+    pub live: bool,
+    #[serde(default)]
+    pub push_count: u32,
+    #[serde(default)]
+    pub updated_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -295,6 +309,21 @@ pub struct Train {
     pub stage: Option<String>,
     pub stage_states: Vec<StageSignal>,
     pub node_id: Option<String>,
+    #[serde(default)]
+    pub queued_at_ms: u64,
+    #[serde(default)]
+    pub pr_number: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PushRunEntry {
+    pub job_id: String,
+    #[serde(rename = "ref")]
+    pub ref_name: String,
+    pub commit_sha: String,
+    pub status: JobState,
+    pub pr_number: Option<u32>,
+    pub queued_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -318,6 +347,8 @@ pub struct RepoTopology {
     pub stations: Vec<Station>,
     pub branches: Vec<TopologyBranch>,
     pub trains: Vec<Train>,
+    #[serde(default)]
+    pub push_history: Vec<PushRunEntry>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -719,8 +750,23 @@ fn brief(r: &JobRecord) -> JobBrief {
     }
 }
 
-fn train(r: &JobRecord) -> Train {
+fn sanitize_opt_node(raw: Option<String>, unredacted: bool) -> Option<String> {
+    raw.map(|id| {
+        if unredacted {
+            id
+        } else {
+            crate::app::sanitize_public_node_id(&id)
+        }
+    })
+}
+
+fn train(r: &JobRecord, pr_number: Option<u32>, unredacted: bool) -> Train {
     let cur = current_stage(r);
+    let raw_node = cur.and_then(|s| match &s.status {
+        crate::job::StageStatus::Assigned { node_id, .. }
+        | crate::job::StageStatus::Running { node_id, .. } => Some(node_id.clone()),
+        _ => s.assigned_node.clone(),
+    });
     Train {
         job_id: r.job.id.clone(),
         ref_name: normalize_ref(&r.job.ref_name).to_string(),
@@ -730,26 +776,28 @@ fn train(r: &JobRecord) -> Train {
         stage_states: r
             .stages
             .iter()
-            .map(|s| StageSignal {
-                station: s.id.clone(),
-                state: stage_state(&s.status),
-                node_id: s.assigned_node.clone().or_else(|| match &s.status {
+            .map(|s| {
+                let stage_node = s.assigned_node.clone().or_else(|| match &s.status {
                     crate::job::StageStatus::Assigned { node_id, .. }
                     | crate::job::StageStatus::Running { node_id, .. } => Some(node_id.clone()),
                     _ => None,
-                }),
+                });
+                StageSignal {
+                    station: s.id.clone(),
+                    state: stage_state(&s.status),
+                    node_id: sanitize_opt_node(stage_node, unredacted),
+                }
             })
             .collect(),
-        node_id: cur.and_then(|s| match &s.status {
-            crate::job::StageStatus::Assigned { node_id, .. }
-            | crate::job::StageStatus::Running { node_id, .. } => Some(node_id.clone()),
-            _ => s.assigned_node.clone(),
-        }),
+        node_id: sanitize_opt_node(raw_node, unredacted),
+        queued_at_ms: dt_ms(r.job.queued_at),
+        pr_number: pr_number.or_else(|| r.job.pr_number.and_then(|n| u32::try_from(n).ok())),
     }
 }
 
 /// `GET /api/repos/{owner}/{repo}/topology`
 pub async fn repo_topology(
+    extensions: axum::http::Extensions,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path((owner, repo)): Path<(String, String)>,
@@ -760,10 +808,14 @@ pub async fn repo_topology(
         &headers,
         None,
     );
-    if let Some(denied) = eval.gate_public_read("ci:repos.public.read") {
-        return denied;
+    let verified_mtls = crate::app::is_verified_mtls_peer(&state, &extensions);
+    if !verified_mtls {
+        if let Some(denied) = eval.gate_public_read("ci:repos.public.read") {
+            return denied;
+        }
     }
-    let authed = eval.has_policy("ci:repos.private.read");
+    let authed = verified_mtls || eval.has_policy("ci:repos.private.read");
+    let unredacted = verified_mtls || eval.has_unredacted_read(mu_auth::POLICY_CI_UNREDACTED_READ);
     let Some(res) = resolve_visible(&state, &owner, &repo, authed).await else {
         return not_found(&owner, &repo);
     };
@@ -804,15 +856,27 @@ pub async fn repo_topology(
             .find(|r| normalize_ref(&r.job.ref_name) == branch)
             .copied()
     };
+    let job_count_on = |branch: &str| -> u32 {
+        u32::try_from(
+            repo_jobs
+                .iter()
+                .filter(|r| normalize_ref(&r.job.ref_name) == branch)
+                .count(),
+        )
+        .unwrap_or(u32::MAX)
+    };
     let is_live = |r: &JobRecord| matches!(r.status, JobStatus::Queued | JobStatus::Running { .. });
 
-    // Branches: tracked feat/** and open-PR branches, plus feat/** refs with a live job.
-    let mut branches: Vec<TopologyBranch> = res
-        .entry
-        .branches
-        .values()
-        .filter(|b| b.is_listed())
-        .map(|b| TopologyBranch {
+    // Branches: all live feat/** and open/draft PR branches, plus up to 12 most recent
+    // archived (merged/closed/deleted within 14d) branches so the UI can show history.
+    let mut live_branches: Vec<TopologyBranch> = Vec::new();
+    let mut archived_branches: Vec<(&super::BranchEntry, TopologyBranch)> = Vec::new();
+    let mut pr_by_ref: BTreeMap<String, u32> = BTreeMap::new();
+    for b in res.entry.branches.values().filter(|b| b.is_listed()) {
+        if let Some(n) = b.pr_number {
+            pr_by_ref.insert(b.ref_name.clone(), n);
+        }
+        let dto = TopologyBranch {
             ref_name: b.ref_name.clone(),
             base_ref: b.base_ref.clone(),
             fork_stage: b.fork_stage.clone(),
@@ -820,8 +884,20 @@ pub async fn repo_topology(
             pr_number: b.pr_number,
             head_sha: b.head_sha.clone(),
             last_job: latest_on(&b.ref_name).map(brief),
-        })
-        .collect();
+            live: b.is_live(),
+            push_count: b.push_count.max(job_count_on(&b.ref_name)).max(1),
+            updated_at_ms: dt_ms(b.updated_at),
+        };
+        if b.is_live() {
+            live_branches.push(dto);
+        } else {
+            archived_branches.push((b, dto));
+        }
+    }
+    archived_branches.sort_by_key(|(b, _)| std::cmp::Reverse(b.updated_at));
+    let mut branches = live_branches;
+    branches.extend(archived_branches.into_iter().take(12).map(|(_, dto)| dto));
+
     let mut listed: BTreeSet<String> = branches.iter().map(|b| b.ref_name.clone()).collect();
     for r in &repo_jobs {
         let b = normalize_ref(&r.job.ref_name);
@@ -836,9 +912,12 @@ pub async fn repo_topology(
                 base_ref: default_branch.clone(),
                 fork_stage: None,
                 pr_state: PrState::None,
-                pr_number: None,
+                pr_number: r.job.pr_number.and_then(|n| u32::try_from(n).ok()),
                 head_sha: Some(r.job.commit_sha.clone()),
                 last_job: latest_on(b).map(brief),
+                live: true,
+                push_count: job_count_on(b).max(1),
+                updated_at_ms: dt_ms(r.updated_at),
             });
         }
     }
@@ -848,16 +927,38 @@ pub async fn repo_topology(
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut trains = Vec::new();
     for r in repo_jobs.iter().filter(|r| is_live(r)) {
+        let r_ref = normalize_ref(&r.job.ref_name);
         seen.insert(r.job.id.clone());
-        trains.push(train(r));
+        trains.push(train(r, pr_by_ref.get(r_ref).copied(), unredacted));
     }
     for b in std::iter::once(default_branch.as_str()).chain(listed.iter().map(String::as_str)) {
         if let Some(r) = latest_on(b) {
             if seen.insert(r.job.id.clone()) {
-                trains.push(train(r));
+                trains.push(train(r, pr_by_ref.get(b).copied(), unredacted));
             }
         }
     }
+
+    // Push cadence histogram: up to 32 most recent non-skipped jobs, oldest first.
+    let mut push_history: Vec<PushRunEntry> = repo_jobs
+        .iter()
+        .take(32)
+        .map(|r| {
+            let r_ref = normalize_ref(&r.job.ref_name);
+            PushRunEntry {
+                job_id: r.job.id.clone(),
+                ref_name: r_ref.to_string(),
+                commit_sha: r.job.commit_sha.clone(),
+                status: job_state(&r.status),
+                pr_number: pr_by_ref
+                    .get(r_ref)
+                    .copied()
+                    .or_else(|| r.job.pr_number.and_then(|n| u32::try_from(n).ok())),
+                queued_at_ms: dt_ms(r.job.queued_at),
+            }
+        })
+        .collect();
+    push_history.reverse();
 
     json_ok(&RepoTopology {
         owner: res.owner,
@@ -868,6 +969,7 @@ pub async fn repo_topology(
         stations,
         branches,
         trains,
+        push_history,
     })
 }
 

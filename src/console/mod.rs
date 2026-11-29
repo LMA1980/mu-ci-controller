@@ -158,6 +158,10 @@ pub struct BranchEntry {
     pub pr_number: Option<u32>,
     #[serde(default)]
     pub head_sha: Option<String>,
+    #[serde(default)]
+    pub deleted_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub push_count: u32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -168,8 +172,27 @@ impl BranchEntry {
         self.ref_name.starts_with("feat/") || self.pr_number.is_some()
     }
 
-    /// Branches listed in the topology: `feat/**` plus open (or draft) pull requests.
+    /// True while the branch is still open / unmerged and undeleted.
+    pub(crate) fn is_live(&self) -> bool {
+        self.deleted_at.is_none() && !matches!(self.pr_state, PrState::Merged | PrState::Closed)
+    }
+
+    /// Branches listed in the topology: live `feat/**` or open/draft PRs, plus
+    /// recently merged/closed/deleted `feat/**` or PR branches retained for 14 days.
     pub(crate) fn is_listed(&self) -> bool {
+        self.is_listed_at(Utc::now())
+    }
+
+    pub(crate) fn is_listed_at(&self, now: DateTime<Utc>) -> bool {
+        if self.deleted_at.is_some() {
+            let within_window = self
+                .deleted_at
+                .is_some_and(|at| now - at < chrono::Duration::days(14));
+            return within_window && self.emits_events();
+        }
+        if matches!(self.pr_state, PrState::Merged | PrState::Closed) {
+            return (now - self.updated_at < chrono::Duration::days(14)) && self.emits_events();
+        }
         self.ref_name.starts_with("feat/")
             || matches!(self.pr_state, PrState::Open | PrState::Draft)
     }
@@ -992,6 +1015,8 @@ impl ConsoleState {
                             let head = Some(after.to_string()).filter(|s| !s.is_empty());
                             if let Some(b) = entry.branches.get_mut(branch) {
                                 b.head_sha = head;
+                                b.deleted_at = None;
+                                b.push_count = b.push_count.saturating_add(1);
                                 b.updated_at = Utc::now();
                                 changed = true;
                             } else if created || branch.starts_with("feat/") {
@@ -1621,6 +1646,7 @@ impl ConsoleState {
                             if sha_opt.is_some() {
                                 b.head_sha = sha_opt.clone();
                             }
+                            b.deleted_at = None;
                             b.updated_at = now;
                         })
                         .or_insert_with(|| BranchEntry {
@@ -1630,6 +1656,8 @@ impl ConsoleState {
                             pr_state: PrState::None,
                             pr_number: None,
                             head_sha: sha_opt,
+                            deleted_at: None,
+                            push_count: 1,
                             created_at: now,
                             updated_at: now,
                         });
@@ -1709,11 +1737,46 @@ fn branch_created(
     fork_stage: Option<String>,
     pr: Option<(u32, PrState)>,
 ) -> Option<(ConsoleEventKind, Value)> {
-    if ref_name == entry.default_branch() || entry.branches.contains_key(ref_name) {
+    if ref_name == entry.default_branch() {
         return None;
     }
     let now = Utc::now();
     entry.deleted_branches.remove(ref_name);
+    if let Some(existing) = entry.branches.get_mut(ref_name) {
+        existing.deleted_at?;
+        // Revive an archived branch name when re-created upstream.
+        existing.base_ref = base_ref.to_string();
+        if fork_stage.is_some() {
+            existing.fork_stage = fork_stage;
+        }
+        if head_sha.is_some() {
+            existing.head_sha = head_sha;
+        }
+        if let Some((num, st)) = pr {
+            existing.pr_number = Some(num);
+            existing.pr_state = st;
+        } else {
+            existing.pr_number = None;
+            existing.pr_state = PrState::None;
+        }
+        existing.deleted_at = None;
+        existing.push_count = existing.push_count.saturating_add(1).max(1);
+        existing.updated_at = now;
+        let ev = existing.emits_events().then(|| {
+            (
+                ConsoleEventKind::BranchCreated,
+                json!({
+                    "owner": entry.owner,
+                    "repo": entry.repo,
+                    "ref": existing.ref_name,
+                    "base_ref": existing.base_ref,
+                    "fork_stage": existing.fork_stage,
+                    "head_sha": existing.head_sha,
+                }),
+            )
+        });
+        return ev;
+    }
     let b = BranchEntry {
         ref_name: ref_name.to_string(),
         base_ref: base_ref.to_string(),
@@ -1721,6 +1784,8 @@ fn branch_created(
         pr_state: pr.map(|p| p.1).unwrap_or_default(),
         pr_number: pr.map(|p| p.0),
         head_sha,
+        deleted_at: None,
+        push_count: 1,
         created_at: now,
         updated_at: now,
     };
@@ -1747,9 +1812,16 @@ fn branch_deleted(entry: &mut RepoEntry, ref_name: &str) -> Option<(ConsoleEvent
         .deleted_branches
         .retain(|_, at| now - *at < chrono::Duration::days(1));
     entry.deleted_branches.insert(ref_name.to_string(), now);
-    let b = entry.branches.remove(ref_name)?;
-    b.emits_events().then(|| {
-        (
+    // Prune archived branches older than 14 days so history stays bounded.
+    entry.branches.retain(|_, b| {
+        b.deleted_at
+            .is_none_or(|at| now - at < chrono::Duration::days(14))
+    });
+    let b = entry.branches.get_mut(ref_name)?;
+    if b.emits_events() {
+        b.deleted_at = Some(now);
+        b.updated_at = now;
+        Some((
             ConsoleEventKind::BranchDeleted,
             json!({
                 "owner": entry.owner,
@@ -1757,8 +1829,11 @@ fn branch_deleted(entry: &mut RepoEntry, ref_name: &str) -> Option<(ConsoleEvent
                 "ref": b.ref_name,
                 "merged": b.pr_state == PrState::Merged,
             }),
-        )
-    })
+        ))
+    } else {
+        entry.branches.remove(ref_name);
+        None
+    }
 }
 
 fn observe_pull_request(
@@ -1816,18 +1891,26 @@ fn observe_pull_request(
         _ => PrState::Open,
     };
 
-    if !entry.branches.contains_key(&key) {
-        if matches!(new_state, PrState::Merged | PrState::Closed) {
+    let missing_or_archived = entry
+        .branches
+        .get(&key)
+        .is_none_or(|b| b.deleted_at.is_some());
+    if missing_or_archived {
+        if matches!(new_state, PrState::Merged | PrState::Closed)
+            && !entry.branches.contains_key(&key)
+        {
             return out;
         }
-        out.extend(branch_created(
-            entry,
-            &key,
-            &base_ref,
-            head_sha.clone(),
-            fork_stage,
-            Some((number, PrState::None)),
-        ));
+        if !matches!(new_state, PrState::Merged | PrState::Closed) {
+            out.extend(branch_created(
+                entry,
+                &key,
+                &base_ref,
+                head_sha.clone(),
+                fork_stage,
+                Some((number, PrState::None)),
+            ));
+        }
     }
     let Some(b) = entry.branches.get_mut(&key) else {
         return out;
@@ -1854,9 +1937,9 @@ fn observe_pull_request(
             }),
         ));
     }
-    // Fork branches never receive `delete` webhooks: forget them once closed.
+    // Fork branches never receive `delete` webhooks: mark them archived once closed.
     if is_fork && matches!(new_state, PrState::Merged | PrState::Closed) {
-        entry.branches.remove(&key);
+        b.deleted_at = Some(Utc::now());
     }
     out
 }
@@ -2268,5 +2351,70 @@ mod tests {
                 && !redacted.contains("ghp_secret12345"),
             "sanitize_log_text must redact deep paths, IPv4 octets, and secrets"
         );
+    }
+
+    #[test]
+    fn merged_pr_branch_remains_listed_after_branch_deleted() {
+        let mut entry = RepoEntry::new("LMA1980", "sample-repo");
+        entry.default_branch = Some("main".into());
+        let created = branch_created(
+            &mut entry,
+            "feat/3d-matrix",
+            "main",
+            Some("11111111".into()),
+            Some("fmt-check".into()),
+            Some((42, PrState::Open)),
+        );
+        assert!(created.is_some());
+        let pr_close_payload = json!({
+            "action": "closed",
+            "number": 42,
+            "pull_request": {
+                "number": 42,
+                "draft": false,
+                "merged": true,
+                "head": { "ref": "feat/3d-matrix", "sha": "22222222", "repo": { "full_name": "LMA1980/sample-repo" } },
+                "base": { "ref": "main" }
+            }
+        });
+        let pr_evs = observe_pull_request(
+            &mut entry,
+            &pr_close_payload,
+            "LMA1980/sample-repo",
+            "main",
+            None,
+        );
+        assert_eq!(pr_evs.len(), 1);
+        let del = branch_deleted(&mut entry, "feat/3d-matrix").expect("emit branch_deleted");
+        assert_eq!(del.0, ConsoleEventKind::BranchDeleted);
+        assert_eq!(del.1["merged"], true);
+
+        let archived = entry
+            .branches
+            .get("feat/3d-matrix")
+            .expect("merged PR branch retained");
+        assert!(!archived.is_live());
+        assert!(archived.is_listed());
+        assert_eq!(archived.pr_state, PrState::Merged);
+        assert_eq!(archived.pr_number, Some(42));
+        assert!(archived.deleted_at.is_some());
+
+        // Re-creating the same branch revives it cleanly with incremented push_count.
+        let revived = branch_created(
+            &mut entry,
+            "feat/3d-matrix",
+            "main",
+            Some("33333333".into()),
+            None,
+            None,
+        );
+        assert!(revived.is_some());
+        let b = entry
+            .branches
+            .get("feat/3d-matrix")
+            .expect("revived branch");
+        assert!(b.is_live());
+        assert_eq!(b.push_count, 2);
+        assert_eq!(b.pr_state, PrState::None);
     }
 }
