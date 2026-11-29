@@ -513,7 +513,7 @@ fn parse_node_alias_map() -> Vec<(String, String)> {
     map
 }
 
-fn sanitize_public_node_id(raw: &str) -> String {
+pub(crate) fn sanitize_public_node_id(raw: &str) -> String {
     let lower = raw.to_ascii_lowercase();
     for (k, v) in parse_node_alias_map() {
         if lower.contains(&k) {
@@ -671,7 +671,7 @@ pub async fn get_queue(headers: HeaderMap, State(state): State<Arc<AppState>>) -
     json_response(StatusCode::OK, serde_json::to_value(snap).unwrap())
 }
 
-fn is_verified_mtls_peer(state: &AppState, extensions: &axum::http::Extensions) -> bool {
+pub(crate) fn is_verified_mtls_peer(state: &AppState, extensions: &axum::http::Extensions) -> bool {
     extensions
         .get::<crate::tls::VerifiedMtlsClient>()
         .is_some_and(|client| {
@@ -2587,6 +2587,244 @@ mod tests {
         assert_eq!(
             trusted_status_json["nodes"][0]["node_id"],
             "worker-alpha.corp.internal"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn topology_exposes_push_history_retained_merged_pr_and_gates_stage_nodes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = Config {
+            bind_addr: "127.0.0.1:0".to_string(),
+            workspace_dir: tmp.path().to_path_buf(),
+            node_id: "control-plane.corp.internal".to_string(),
+            mtls_allowed_sans: vec![".cluster.internal".to_string()],
+            ..Config::default()
+        };
+        let job_store = JobStore::new(10, Some(tmp.path()));
+        let cluster = ClusterRegistry::new();
+        let (tx, _rx) = mpsc::channel(16);
+        let (log_broadcaster, _) = broadcast::channel(64);
+        let console = ConsoleState::default();
+        console.attach_storage(Arc::clone(job_store.storage()));
+
+        // Enqueue a job with multi-node stage assignments on a branch with a merged PR.
+        let job = crate::job::Job {
+            id: "job-1793563200-abcdef12".to_string(),
+            event_type: "pull_request".to_string(),
+            repo_name: "LMA1980/sample-topo".to_string(),
+            clone_url: "https://github.com/LMA1980/sample-topo.git".to_string(),
+            commit_sha: "abcdef12".to_string(),
+            ref_name: "refs/heads/feat/3d-trace".to_string(),
+            sender: "LMA1980".to_string(),
+            pr_number: Some(42),
+            queued_at: chrono::Utc::now(),
+        };
+        let stages = vec![
+            crate::job::StageRecord {
+                id: "fmt-check".to_string(),
+                name: "FMT".to_string(),
+                tags: vec![],
+                threads: 2,
+                toolchain: None,
+                depends_on: vec![],
+                status: crate::job::StageStatus::Completed {
+                    duration_secs: 4,
+                    exit_code: 0,
+                },
+                assigned_node: Some("worker-alpha.corp.internal".to_string()),
+                exclusive: false,
+                skip_if_unavailable: false,
+                skip_reason_code: None,
+                skip_capability: None,
+            },
+            crate::job::StageRecord {
+                id: "test-check".to_string(),
+                name: "TESTS".to_string(),
+                tags: vec![],
+                threads: 4,
+                toolchain: None,
+                depends_on: vec!["fmt-check".to_string()],
+                status: crate::job::StageStatus::Running {
+                    node_id: "worker-beta.corp.internal".to_string(),
+                    started_at: chrono::Utc::now(),
+                    pid: None,
+                },
+                assigned_node: Some("worker-beta.corp.internal".to_string()),
+                exclusive: false,
+                skip_if_unavailable: false,
+                skip_reason_code: None,
+                skip_capability: None,
+            },
+        ];
+        let job_id = job.id.clone();
+        job_store.enqueue_job(job, tmp.path().join("job.log")).await;
+        job_store.set_stages(&job_id, stages).await;
+
+        // Seed public repo entry + merged deleted PR branch via webhook ingestion.
+        console
+            .observe_webhook(
+                "pull_request",
+                &serde_json::json!({
+                    "action": "closed",
+                    "number": 42,
+                    "repository": {
+                        "full_name": "LMA1980/sample-topo",
+                        "private": false,
+                        "default_branch": "main"
+                    },
+                    "pull_request": {
+                        "number": 42,
+                        "draft": false,
+                        "merged": true,
+                        "head": {
+                            "ref": "feat/3d-trace",
+                            "sha": "abcdef12",
+                            "repo": { "full_name": "LMA1980/sample-topo" }
+                        },
+                        "base": { "ref": "main" }
+                    }
+                }),
+                &job_store,
+            )
+            .await;
+        // Simulate GitHub deleting the merged branch after opening/merging.
+        console
+            .observe_webhook(
+                "pull_request",
+                &serde_json::json!({
+                    "action": "opened",
+                    "number": 43,
+                    "repository": {
+                        "full_name": "LMA1980/sample-topo",
+                        "private": false,
+                        "default_branch": "main"
+                    },
+                    "pull_request": {
+                        "number": 43,
+                        "draft": false,
+                        "merged": false,
+                        "head": {
+                            "ref": "feat/live-pr",
+                            "sha": "12345678",
+                            "repo": { "full_name": "LMA1980/sample-topo" }
+                        },
+                        "base": { "ref": "main" }
+                    }
+                }),
+                &job_store,
+            )
+            .await;
+        console
+            .observe_webhook(
+                "pull_request",
+                &serde_json::json!({
+                    "action": "closed",
+                    "number": 43,
+                    "repository": {
+                        "full_name": "LMA1980/sample-topo",
+                        "private": false,
+                        "default_branch": "main"
+                    },
+                    "pull_request": {
+                        "number": 43,
+                        "draft": false,
+                        "merged": true,
+                        "head": {
+                            "ref": "feat/live-pr",
+                            "sha": "12345678",
+                            "repo": { "full_name": "LMA1980/sample-topo" }
+                        },
+                        "base": { "ref": "main" }
+                    }
+                }),
+                &job_store,
+            )
+            .await;
+        console
+            .observe_webhook(
+                "delete",
+                &serde_json::json!({
+                    "ref_type": "branch",
+                    "ref": "feat/live-pr",
+                    "repository": {
+                        "full_name": "LMA1980/sample-topo",
+                        "private": false,
+                        "default_branch": "main"
+                    }
+                }),
+                &job_store,
+            )
+            .await;
+
+        let state = Arc::new(AppState {
+            config,
+            job_store,
+            cluster,
+            tx,
+            log_broadcaster,
+            console,
+        });
+        let app = create_router(state);
+
+        // Plain HTTP without ci:unredacted.read receives sanitized stage node_ids + retained merged PR + push_history.
+        let plain_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/repos/LMA1980/sample-topo/topology")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plain_resp.status(), StatusCode::OK);
+        let plain_bytes = axum::body::to_bytes(plain_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let plain_json: serde_json::Value = serde_json::from_slice(&plain_bytes).unwrap();
+        assert_eq!(plain_json["push_history"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            plain_json["trains"][0]["stage_states"][0]["node_id"],
+            "worker-alpha.example.invalid"
+        );
+        assert_eq!(
+            plain_json["trains"][0]["stage_states"][1]["node_id"],
+            "worker-beta.example.invalid"
+        );
+        let archived_branch = plain_json["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["ref"] == "feat/live-pr")
+            .expect("merged deleted branch retained");
+        assert_eq!(archived_branch["live"], false);
+        assert_eq!(archived_branch["pr_state"], "merged");
+        assert_eq!(archived_branch["pr_number"], 43);
+
+        // Trusted mTLS client with ci:unredacted.read receives canonical stage node_ids.
+        let mut trusted_req = Request::builder()
+            .uri("/api/repos/LMA1980/sample-topo/topology")
+            .body(Body::empty())
+            .unwrap();
+        trusted_req
+            .extensions_mut()
+            .insert(crate::tls::VerifiedMtlsClient {
+                sans: vec!["cd-controller.cluster.internal".to_string()],
+            });
+        let trusted_resp = app.oneshot(trusted_req).await.unwrap();
+        assert_eq!(trusted_resp.status(), StatusCode::OK);
+        let trusted_bytes = axum::body::to_bytes(trusted_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let trusted_json: serde_json::Value = serde_json::from_slice(&trusted_bytes).unwrap();
+        assert_eq!(
+            trusted_json["trains"][0]["stage_states"][0]["node_id"],
+            "worker-alpha.corp.internal"
+        );
+        assert_eq!(
+            trusted_json["trains"][0]["stage_states"][1]["node_id"],
+            "worker-beta.corp.internal"
         );
     }
 }

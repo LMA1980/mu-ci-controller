@@ -156,7 +156,10 @@ The `RepoTopology` consumed by Trainway.
       "pr_state": "open",
       "pr_number": 7,
       "head_sha": "7777…",
-      "last_job": { "job_id": "job-…-77777777", "status": "running", "commit_sha": "7777…", "stage": "clippy" }
+      "last_job": { "job_id": "job-…-77777777", "status": "running", "commit_sha": "7777…", "stage": "clippy" },
+      "live": true,
+      "push_count": 3,
+      "updated_at_ms": 1793563200000
     }
   ],
   "trains": [
@@ -167,11 +170,23 @@ The `RepoTopology` consumed by Trainway.
       "commit_sha": "7777…",
       "stage": "clippy",
       "node_id": "node-a",
+      "queued_at_ms": 1793563200000,
+      "pr_number": 7,
       "stage_states": [
-        { "station": "fmt", "state": "passed", "node_id": null },
+        { "station": "fmt", "state": "passed", "node_id": "node-a" },
         { "station": "clippy", "state": "running", "node_id": "node-a" },
         { "station": "test", "state": "pending", "node_id": null }
       ]
+    }
+  ],
+  "push_history": [
+    {
+      "job_id": "job-…-77777777",
+      "ref": "feat/rail",
+      "commit_sha": "7777…",
+      "status": "running",
+      "pr_number": 7,
+      "queued_at_ms": 1793563200000
     }
   ]
 }
@@ -180,13 +195,17 @@ The `RepoTopology` consumed by Trainway.
 | Field | Meaning |
 |---|---|
 | `stations_source` | `workflow` (`.actionrunner/ActionRunner.yml` on the default branch) → `job` (stage list of the repo's latest job) → `default` (controller default pipeline: `fmt-check`, `clippy-check`, `native-k3`) |
-| `branches[]` | `feat/**` branches plus branches with an open or draft PR. `feat/**` refs with a live job are included even without a webhook record. Deleted refs are excluded |
+| `branches[]` | Live `feat/**` and open/draft PR branches, plus up to 12 recently merged/closed/deleted `feat/**` or PR branches retained for 14 days (`live: false`). `feat/**` refs with a live job are included even without a webhook record |
+| `branches[].live` | `true` while the branch is active and unmerged; `false` after merge, PR close, or ref deletion |
+| `branches[].push_count` | Number of observed pushes / jobs recorded for the branch (`>= 1`) |
 | `base_ref` | The default branch for `create`/`push`, or the PR base for pull requests |
 | `fork_stage` | Station the main line's latest train was at when the branch was first seen (`null` if unknown) |
 | `pr_state` | `none` \| `open` \| `draft` \| `merged` \| `closed`. Fork PR branches are keyed `owner:ref` |
 | `trains[]` | Every queued or running job, plus the latest job on the main line and on each listed branch |
 | `trains[].stage` | Current station: the first running stage, else the first failed one, else the first pending one, else the last stage |
+| `stage_states[].node_id` | Per-stage worker node identifier, sanitized via `sanitize_public_node_id` unless the caller holds `ci:unredacted.read` |
 | `stage_states[].state` | `pending` \| `running` \| `passed` \| `failed` \| `skipped` |
+| `push_history[]` | Up to 32 most recent non-skipped jobs for the repository in chronological order (oldest first) for the upstream push cadence histogram |
 | `status` (job) | `queued` \| `running` \| `passed` \| `failed` \| `skipped` |
 | `fabric_rev` | Global `u64` counter, bumped on every topology change: branch create/delete, PR state, stage change, node membership, or a submodule/station graph change. It is persisted, so it stays monotonic across restarts |
 

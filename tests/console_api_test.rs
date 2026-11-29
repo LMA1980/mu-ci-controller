@@ -632,7 +632,7 @@ async fn topology_tracks_simulated_webhooks() {
         ])
     );
 
-    // PR merged, then branch deleted: siding leaves the topology.
+    // PR merged, then branch deleted: siding remains retained as archived history (`live: false`).
     assert!(post_webhook(
         &app,
         "pull_request",
@@ -654,6 +654,7 @@ async fn topology_tracks_simulated_webhooks() {
         .find(|b| b["ref"] == "feat/rail")
         .unwrap();
     assert_eq!(rail["pr_state"], "merged");
+    assert_eq!(rail["live"], false);
 
     assert!(post_webhook(
         &app,
@@ -664,11 +665,15 @@ async fn topology_tracks_simulated_webhooks() {
     .await
     .is_success());
     let (_, t3) = get_json(&app, "/api/repos/LMA1980/railway/topology", None).await;
-    assert!(t3["branches"]
+    let rail_after_del = t3["branches"]
         .as_array()
         .unwrap()
         .iter()
-        .all(|b| b["ref"] != "feat/rail"));
+        .find(|b| b["ref"] == "feat/rail")
+        .expect("merged PR branch retained as archived history");
+    assert_eq!(rail_after_del["live"], false);
+    assert_eq!(rail_after_del["pr_state"], "merged");
+    assert_eq!(rail_after_del["pr_number"], 7);
     assert!(t3["fabric_rev"].as_u64().unwrap() > t2["fabric_rev"].as_u64().unwrap());
 }
 
