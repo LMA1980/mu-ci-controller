@@ -2411,6 +2411,155 @@ mod post_ci_cd {
         Ok(clean)
     }
 
+    fn ensure_no_symlink_components(base: &Path, rel: &Path) -> Result<(), String> {
+        let mut cur = base.to_path_buf();
+        for comp in rel.components() {
+            cur.push(comp);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "Refusing symlink path component '{}'",
+                            cur.display()
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!("Failed to stat path '{}': {e}", cur.display()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_non_symlink_regular_file(path: &Path, label: &str) -> Result<bool, String> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("Refusing symlink {label} '{}'", path.display()));
+                }
+                Ok(meta.is_file())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!("Failed to stat {label} '{}': {e}", path.display())),
+        }
+    }
+
+    fn absolutize_path(path: &Path) -> Result<PathBuf, String> {
+        if path.is_absolute() {
+            Ok(path.to_path_buf())
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .map_err(|e| format!("Failed to resolve current directory: {e}"))
+        }
+    }
+
+    fn push_unique_path(out: &mut Vec<PathBuf>, candidate: PathBuf) {
+        if !out.iter().any(|existing| existing == &candidate) {
+            out.push(candidate);
+        }
+    }
+
+    fn parse_workflow_working_dirs(workspace_root: &Path) -> Result<Vec<PathBuf>, String> {
+        const WORKFLOW_FILES: [&str; 3] = [
+            ".muci/mu-ci.yml",
+            ".muci/mu-ci.yaml",
+            ".actionrunner/ActionRunner.yml",
+        ];
+        let mut out = Vec::new();
+        for rel_wf in WORKFLOW_FILES {
+            let rel_path = Path::new(rel_wf);
+            ensure_no_symlink_components(workspace_root, rel_path)?;
+            let wf_path = workspace_root.join(rel_path);
+            if !ensure_non_symlink_regular_file(&wf_path, "workflow file")? {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&wf_path) else {
+                continue;
+            };
+            let Ok(val) = serde_yaml::from_str::<serde_yaml::Value>(&raw) else {
+                continue;
+            };
+            let mut candidates: Vec<(u8, String, String)> = Vec::new();
+            if let Some(wd) = val
+                .get("cd")
+                .and_then(|cd| cd.get("working_dir"))
+                .and_then(|v| v.as_str())
+            {
+                candidates.push((0, String::new(), wd.to_string()));
+            }
+            if let Some(tasks) = val.get("tasks").and_then(|t| t.as_mapping()) {
+                for (task_k, task_v) in tasks {
+                    let Some(wd) = task_v.get("working_dir").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let task_name = task_k.as_str().unwrap_or_default().to_string();
+                    let tool = task_v
+                        .get("tool")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let priority = if tool.starts_with("cargo") { 1 } else { 2 };
+                    candidates.push((priority, task_name, wd.to_string()));
+                }
+            }
+            candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, _, raw_wd) in candidates {
+                if matches!(raw_wd.trim(), "." | "./") {
+                    push_unique_path(&mut out, workspace_root.to_path_buf());
+                    continue;
+                }
+                let clean_wd = sanitize_relative_subpath(&raw_wd)?;
+                ensure_no_symlink_components(workspace_root, &clean_wd)?;
+                push_unique_path(&mut out, workspace_root.join(clean_wd));
+            }
+        }
+        Ok(out)
+    }
+
+    fn discover_cargo_workspace_dirs(workspace_root: &Path) -> Result<Vec<PathBuf>, String> {
+        let mut candidates = Vec::new();
+        push_unique_path(&mut candidates, workspace_root.to_path_buf());
+        for wd in parse_workflow_working_dirs(workspace_root)? {
+            push_unique_path(&mut candidates, wd);
+        }
+        let code_rel = Path::new("code");
+        ensure_no_symlink_components(workspace_root, code_rel)?;
+        push_unique_path(&mut candidates, workspace_root.join(code_rel));
+
+        let mut workspaces = Vec::new();
+        for dir in candidates {
+            let manifest = dir.join("Cargo.toml");
+            if ensure_non_symlink_regular_file(&manifest, "Cargo.toml")? {
+                push_unique_path(&mut workspaces, dir);
+            }
+        }
+        Ok(workspaces)
+    }
+
+    fn candidate_prebuilt_target_dirs(
+        workspace_root: &Path,
+        primary_target_dir: Option<&Path>,
+    ) -> Result<Vec<PathBuf>, String> {
+        let mut dirs = Vec::new();
+        if let Some(primary) = primary_target_dir {
+            push_unique_path(&mut dirs, primary.to_path_buf());
+        }
+        for rel in [Path::new("target"), Path::new("code/target")] {
+            ensure_no_symlink_components(workspace_root, rel)?;
+            push_unique_path(&mut dirs, workspace_root.join(rel));
+        }
+        for ws_dir in discover_cargo_workspace_dirs(workspace_root)? {
+            let target = ws_dir.join("target");
+            if let Ok(rel) = target.strip_prefix(workspace_root) {
+                ensure_no_symlink_components(workspace_root, rel)?;
+            }
+            push_unique_path(&mut dirs, target);
+        }
+        Ok(dirs)
+    }
+
     fn collect_sorted_files(
         root: &Path,
         current: &Path,
@@ -2790,6 +2939,7 @@ mod post_ci_cd {
     ) -> Result<PackagedArtifact, String> {
         let expected_arch = infer_target_arch_from_nodes(&summary.target_nodes);
         let candidates = candidate_binary_names(summary, repo_name);
+        let target_dirs = candidate_prebuilt_target_dirs(workspace_root, Some(target_dir))?;
 
         if let Some(raw_art) = summary.artifact.as_deref() {
             let rel_art = sanitize_relative_subpath(art_or_raw(raw_art))?;
@@ -2817,29 +2967,38 @@ mod post_ci_cd {
             }
         }
 
-        for rel_dir in candidate_target_release_subdirs(expected_arch) {
-            let abs_dir = target_dir.join(&rel_dir);
-            for bin_name in &candidates {
-                let bin_path = abs_dir.join(bin_name);
-                if let Some(pkg) = read_validated_binary(&bin_path, expected_arch)? {
-                    return Ok(pkg);
+        for t_dir in &target_dirs {
+            for rel_dir in candidate_target_release_subdirs(expected_arch) {
+                let abs_dir = t_dir.join(&rel_dir);
+                for bin_name in &candidates {
+                    let bin_path = abs_dir.join(bin_name);
+                    if let Some(pkg) = read_validated_binary(&bin_path, expected_arch)? {
+                        return Ok(pkg);
+                    }
                 }
             }
         }
 
-        if workspace_root.join("Cargo.toml").is_file() {
-            let (cargo_bins, _) = discover_cargo_bin_targets(workspace_root);
-            let extra_bins: Vec<String> = cargo_bins
-                .into_iter()
-                .filter(|b| !candidates.iter().any(|existing| existing == b))
-                .collect();
+        let cargo_ws_dirs = discover_cargo_workspace_dirs(workspace_root)?;
+        if !cargo_ws_dirs.is_empty() {
+            let mut extra_bins = Vec::new();
+            for ws_dir in &cargo_ws_dirs {
+                let (cargo_bins, _) = discover_cargo_bin_targets(ws_dir);
+                for bin in cargo_bins {
+                    if !candidates.iter().any(|existing| existing == &bin) {
+                        push_unique_name(&mut extra_bins, &bin);
+                    }
+                }
+            }
             if !extra_bins.is_empty() {
-                for rel_dir in candidate_target_release_subdirs(expected_arch) {
-                    let abs_dir = target_dir.join(&rel_dir);
-                    for bin_name in &extra_bins {
-                        let bin_path = abs_dir.join(bin_name);
-                        if let Some(pkg) = read_validated_binary(&bin_path, expected_arch)? {
-                            return Ok(pkg);
+                for t_dir in &target_dirs {
+                    for rel_dir in candidate_target_release_subdirs(expected_arch) {
+                        let abs_dir = t_dir.join(&rel_dir);
+                        for bin_name in &extra_bins {
+                            let bin_path = abs_dir.join(bin_name);
+                            if let Some(pkg) = read_validated_binary(&bin_path, expected_arch)? {
+                                return Ok(pkg);
+                            }
                         }
                     }
                 }
@@ -3030,40 +3189,35 @@ mod post_ci_cd {
         Some(stem.to_string())
     }
 
-    fn candidate_smoke_deps_dirs(expected_arch: Option<ExpectedElfArch>) -> Vec<PathBuf> {
+    fn candidate_smoke_deps_dirs_under(
+        target_root: &Path,
+        expected_arch: Option<ExpectedElfArch>,
+    ) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
         match expected_arch {
             Some(arch) => {
                 let triple = arch.target_triple();
-                dirs.push(PathBuf::from("target").join(triple).join("release/deps"));
-                dirs.push(PathBuf::from("target/release/deps"));
-                dirs.push(PathBuf::from("target").join(triple).join("debug/deps"));
-                dirs.push(PathBuf::from("target/debug/deps"));
+                dirs.push(target_root.join(triple).join("release/deps"));
+                dirs.push(target_root.join("release/deps"));
+                dirs.push(target_root.join(triple).join("debug/deps"));
+                dirs.push(target_root.join("debug/deps"));
             }
             None => {
-                dirs.push(PathBuf::from("target/release/deps"));
+                dirs.push(target_root.join("release/deps"));
                 for arch in [
                     ExpectedElfArch::Riscv64,
                     ExpectedElfArch::X86_64,
                     ExpectedElfArch::Aarch64,
                 ] {
-                    dirs.push(
-                        PathBuf::from("target")
-                            .join(arch.target_triple())
-                            .join("release/deps"),
-                    );
+                    dirs.push(target_root.join(arch.target_triple()).join("release/deps"));
                 }
-                dirs.push(PathBuf::from("target/debug/deps"));
+                dirs.push(target_root.join("debug/deps"));
                 for arch in [
                     ExpectedElfArch::Riscv64,
                     ExpectedElfArch::X86_64,
                     ExpectedElfArch::Aarch64,
                 ] {
-                    dirs.push(
-                        PathBuf::from("target")
-                            .join(arch.target_triple())
-                            .join("debug/deps"),
-                    );
+                    dirs.push(target_root.join(arch.target_triple()).join("debug/deps"));
                 }
             }
         }
@@ -3126,24 +3280,21 @@ mod post_ci_cd {
         base_name: &str,
         expected_arch: Option<ExpectedElfArch>,
     ) -> Result<Option<(PathBuf, Vec<u8>)>, String> {
-        let mut search_dirs = candidate_smoke_deps_dirs(expected_arch);
-        if let Some(arch) = expected_arch {
-            search_dirs.push(
-                PathBuf::from("target")
-                    .join(arch.target_triple())
-                    .join("release"),
-            );
-            search_dirs.push(
-                PathBuf::from("target")
-                    .join(arch.target_triple())
-                    .join("debug"),
-            );
+        let target_roots = candidate_prebuilt_target_dirs(repo_workspace, None)?;
+        let mut search_dirs = Vec::new();
+        for target_root in &target_roots {
+            search_dirs.extend(candidate_smoke_deps_dirs_under(target_root, expected_arch));
         }
-        search_dirs.push(PathBuf::from("target/release"));
-        search_dirs.push(PathBuf::from("target/debug"));
+        for target_root in &target_roots {
+            if let Some(arch) = expected_arch {
+                search_dirs.push(target_root.join(arch.target_triple()).join("release"));
+                search_dirs.push(target_root.join(arch.target_triple()).join("debug"));
+            }
+            search_dirs.push(target_root.join("release"));
+            search_dirs.push(target_root.join("debug"));
+        }
 
-        for rel_dir in search_dirs {
-            let abs_dir = repo_workspace.join(&rel_dir);
+        for abs_dir in search_dirs {
             let Ok(dir_meta) = std::fs::symlink_metadata(&abs_dir) else {
                 continue;
             };
@@ -3376,16 +3527,12 @@ mod post_ci_cd {
         artifact_sha256: &str,
     ) -> Result<Option<PackagedArtifact>, String> {
         let mut by_stem: BTreeMap<String, Vec<SmokeBinaryCandidate>> = BTreeMap::new();
-        for (rank, rel_dir) in candidate_smoke_deps_dirs(expected_arch)
-            .into_iter()
-            .enumerate()
-        {
-            collect_smoke_candidates_in_dir(
-                &repo_workspace.join(rel_dir),
-                rank,
-                expected_arch,
-                &mut by_stem,
-            )?;
+        let mut rank = 0usize;
+        for target_root in candidate_prebuilt_target_dirs(repo_workspace, None)? {
+            for abs_dir in candidate_smoke_deps_dirs_under(&target_root, expected_arch) {
+                collect_smoke_candidates_in_dir(&abs_dir, rank, expected_arch, &mut by_stem)?;
+                rank += 1;
+            }
         }
 
         if by_stem.is_empty() {
@@ -3427,17 +3574,13 @@ mod post_ci_cd {
             )?;
         }
 
-        if !is_static_web_deployment(summary) {
-            for requested in &summary.integration_tests {
-                let trimmed = requested.trim();
-                if trimmed.starts_with("smoke_")
-                    && !selected.iter().any(|(stem, _)| stem == trimmed)
-                {
-                    return Err(format!(
-                        "CD manifest for '{}' requires smoke test '{}', but no matching compiled 64-bit ELF binary was found",
-                        summary.service_name, trimmed
-                    ));
-                }
+        for requested in &summary.integration_tests {
+            let trimmed = requested.trim();
+            if trimmed.starts_with("smoke_") && !selected.iter().any(|(stem, _)| stem == trimmed) {
+                return Err(format!(
+                    "CD manifest for '{}' requires smoke test '{}', but no matching compiled 64-bit ELF binary was found",
+                    summary.service_name, trimmed
+                ));
             }
         }
 
@@ -3521,114 +3664,16 @@ mod post_ci_cd {
         artifact_sha256: &str,
     ) -> Result<PackagedArtifact, String> {
         let expected_arch = infer_target_arch_from_nodes(&summary.target_nodes);
-        const IT_DIR_CANDIDATES: [&str; 6] = [
-            ".mucd/it",
-            ".mucd/tests",
-            ".muconde/it",
-            ".muconde/tests",
-            "tests/it",
-            "it",
-        ];
-        for rel in IT_DIR_CANDIDATES {
-            let dir_path = repo_workspace.join(rel);
-            let Ok(meta) = std::fs::symlink_metadata(&dir_path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "Refusing symlink IT directory '{}'",
-                    dir_path.display()
-                ));
-            }
-            if meta.is_dir() {
-                if let Some(pkg) =
-                    package_it_directory(&dir_path, &summary.service_name, expected_arch)?
-                {
-                    return Ok(pkg);
-                }
-            }
-        }
-
-        const IT_MANIFEST_FILES: [&str; 3] = [
-            ".mucd/it-manifest.json",
-            ".mucd/manifest.json",
-            "it-manifest.json",
-        ];
-        for rel in IT_MANIFEST_FILES {
-            let file_path = repo_workspace.join(rel);
-            let Ok(meta) = std::fs::symlink_metadata(&file_path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "Refusing symlink IT manifest '{}'",
-                    file_path.display()
-                ));
-            }
-            if meta.is_file() {
-                let raw = std::fs::read(&file_path)
-                    .map_err(|e| format!("Failed to read '{}': {e}", file_path.display()))?;
-                return package_it_manifest_file(
-                    repo_workspace,
-                    &file_path,
-                    &raw,
-                    &summary.service_name,
-                    expected_arch,
-                );
-            }
-        }
-
-        if let Some(pkg) = discover_and_package_smoke_binaries(
-            repo_workspace,
+        let target_dir = resolve_release_target_dir(repo_workspace);
+        let ctx = CompiledSmokePackageCtx {
+            checkout_dir: repo_workspace,
+            target_dir: &target_dir,
             summary,
             expected_arch,
             commit_sha,
             artifact_sha256,
-        )? {
-            return Ok(pkg);
-        }
-
-        let smoke_stems = discover_smoke_test_stems(repo_workspace)?;
-        if !smoke_stems.is_empty() && repo_workspace.join("Cargo.toml").is_file() {
-            let target_dir = resolve_release_target_dir(repo_workspace);
-            let ctx = CompiledSmokePackageCtx {
-                checkout_dir: repo_workspace,
-                target_dir: &target_dir,
-                summary,
-                expected_arch,
-                commit_sha,
-                artifact_sha256,
-            };
-            return compile_and_package_smoke_tests(&ctx, &smoke_stems);
-        }
-
-        let selects_custom_smoke = !is_static_web_deployment(summary)
-            && summary
-                .integration_tests
-                .iter()
-                .any(|t| t.trim().starts_with("smoke_"));
-        if selects_custom_smoke {
-            return Err(format!(
-                "CD manifest for '{}' selects custom smoke tests {:?}, but no .mucd/it* files or compiled smoke_* ELF binaries were found",
-                summary.service_name, summary.integration_tests
-            ));
-        }
-
-        tracing::warn!(
-            service = %summary.service_name,
-            commit = %commit_sha,
-            workspace = %repo_workspace.display(),
-            "No .mucd/it* directory, it-manifest.json, or compiled smoke_* ELF binaries found; packaging empty IT manifest fallback"
-        );
-
-        let gz_bytes =
-            build_fallback_it_manifest_tar_gz(&summary.service_name, commit_sha, artifact_sha256)?;
-        let sha256_hex = compute_sha256_hex(&gz_bytes);
-        Ok(PackagedArtifact {
-            filename: format!("{}-it.tar.gz", summary.service_name),
-            bytes: gz_bytes,
-            sha256_hex,
-        })
+        };
+        package_it_archive_common(&ctx)
     }
 
     struct EphemeralCheckoutDir {
@@ -3809,11 +3854,9 @@ mod post_ci_cd {
         Ok(())
     }
 
-    fn materialize_git_commit_to_dir(
-        repo_workspace: &Path,
-        commit_sha: &str,
-        dest_dir: &Path,
-    ) -> Result<(), String> {
+    const MAX_SUBMODULE_RECURSION_DEPTH: usize = 8;
+
+    fn validate_git_commit_sha(commit_sha: &str) -> Result<&str, String> {
         let sha = commit_sha.trim();
         if sha.is_empty()
             || sha.starts_with('-')
@@ -3824,6 +3867,434 @@ mod post_ci_cd {
                 "Invalid commit_sha '{commit_sha}' for git archive materialization"
             ));
         }
+        Ok(sha)
+    }
+
+    fn validate_git_url(raw_url: &str) -> Result<String, String> {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('-')
+            || trimmed.contains('\0')
+            || trimmed.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err(format!("Invalid submodule URL '{raw_url}'"));
+        }
+        Ok(trimmed.to_string())
+    }
+
+    fn apply_relative_segments(
+        base_segments: &[&str],
+        rel_url: &str,
+    ) -> Result<Vec<String>, String> {
+        let mut out: Vec<String> = base_segments
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| (*s).to_string())
+            .collect();
+        for comp in rel_url.split('/') {
+            match comp {
+                "" | "." => {}
+                ".." => {
+                    if out.pop().is_none() {
+                        return Err(format!(
+                            "Relative submodule URL '{rel_url}' escapes base repository URL"
+                        ));
+                    }
+                }
+                seg => out.push(seg.to_string()),
+            }
+        }
+        Ok(out)
+    }
+
+    fn resolve_submodule_url(repo_workspace: &Path, raw_url: &str) -> Result<String, String> {
+        let cleaned = validate_git_url(raw_url)?;
+        if !cleaned.starts_with("./") && !cleaned.starts_with("../") {
+            return Ok(cleaned);
+        }
+
+        let origin_out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo_workspace)
+            .args(["config", "--get", "remote.origin.url"])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .ok();
+        let origin_url = origin_out
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| repo_workspace.display().to_string());
+
+        let resolved = if let Some((scheme, rest)) = origin_url.split_once("://") {
+            let (authority, raw_path) = match rest.find('/') {
+                Some(idx) => (&rest[..idx], &rest[idx..]),
+                None => (rest, ""),
+            };
+            let base_segs: Vec<&str> = raw_path
+                .trim_end_matches('/')
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .collect();
+            let joined = apply_relative_segments(&base_segs, &cleaned)?;
+            format!("{scheme}://{authority}/{}", joined.join("/"))
+        } else if !origin_url.starts_with('/') {
+            if let Some((prefix, raw_path)) = origin_url.split_once(':') {
+                let base_segs: Vec<&str> = raw_path
+                    .trim_end_matches('/')
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let joined = apply_relative_segments(&base_segs, &cleaned)?;
+                format!("{prefix}:{}", joined.join("/"))
+            } else {
+                let abs_base = absolutize_path(Path::new(&origin_url))?;
+                let abs_base_str = abs_base.to_string_lossy();
+                let base_segs: Vec<&str> = abs_base_str
+                    .trim_end_matches('/')
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let joined = apply_relative_segments(&base_segs, &cleaned)?;
+                format!("/{}", joined.join("/"))
+            }
+        } else {
+            let base_segs: Vec<&str> = origin_url
+                .trim_end_matches('/')
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .collect();
+            let joined = apply_relative_segments(&base_segs, &cleaned)?;
+            format!("/{}", joined.join("/"))
+        };
+
+        validate_git_url(&resolved)
+    }
+
+    fn parse_gitmodules_entries(
+        gitmodules_path: &Path,
+    ) -> Result<BTreeMap<PathBuf, (String, Option<String>)>, String> {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["config", "-z", "--file"])
+            .arg(gitmodules_path)
+            .args(["--get-regexp", r"^submodule\..*\.(path|url)$"])
+            .output()
+            .map_err(|e| {
+                format!(
+                    "Failed spawning git config for '{}': {e}",
+                    gitmodules_path.display()
+                )
+            })?;
+        if !out.status.success() && out.status.code() != Some(1) {
+            return Err(format!(
+                "Failed parsing '{}': {}",
+                gitmodules_path.display(),
+                tail_command_output(&out.stderr)
+            ));
+        }
+
+        let mut by_name: BTreeMap<String, (Option<PathBuf>, Option<String>)> = BTreeMap::new();
+        for record in out.stdout.split(|&b| b == 0) {
+            if record.is_empty() {
+                continue;
+            }
+            let record_str = String::from_utf8_lossy(record);
+            let Some((key, value)) = record_str.split_once('\n') else {
+                continue;
+            };
+            if let Some(name) = key
+                .strip_prefix("submodule.")
+                .and_then(|s| s.strip_suffix(".path"))
+            {
+                let clean_path = sanitize_relative_subpath(value)?;
+                by_name.entry(name.to_string()).or_default().0 = Some(clean_path);
+            } else if let Some(name) = key
+                .strip_prefix("submodule.")
+                .and_then(|s| s.strip_suffix(".url"))
+            {
+                let clean_url = validate_git_url(value)?;
+                by_name.entry(name.to_string()).or_default().1 = Some(clean_url);
+            }
+        }
+
+        let mut by_path = BTreeMap::new();
+        for (name, (path_opt, url_opt)) in by_name {
+            if let Some(sub_path) = path_opt {
+                by_path.insert(sub_path, (name, url_opt));
+            }
+        }
+        Ok(by_path)
+    }
+
+    fn list_gitlinks_at_commit(
+        repo_workspace: &Path,
+        sha: &str,
+    ) -> Result<Vec<(PathBuf, String)>, String> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo_workspace)
+            .args(["ls-tree", "-r", "-z", sha])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .map_err(|e| {
+                format!(
+                    "Failed spawning git ls-tree for '{}' at '{sha}': {e}",
+                    repo_workspace.display()
+                )
+            })?;
+        if !out.status.success() {
+            return Err(format!(
+                "git ls-tree failed for '{}' at '{sha}': {}",
+                repo_workspace.display(),
+                tail_command_output(&out.stderr)
+            ));
+        }
+
+        let mut gitlinks = Vec::new();
+        for record in out.stdout.split(|&b| b == 0) {
+            if record.is_empty() {
+                continue;
+            }
+            let text = String::from_utf8_lossy(record);
+            let Some((meta_part, raw_path)) = text.split_once('\t') else {
+                continue;
+            };
+            let mut parts = meta_part.split_whitespace();
+            let mode = parts.next().unwrap_or_default();
+            let obj_type = parts.next().unwrap_or_default();
+            let obj_sha = parts.next().unwrap_or_default();
+            if mode == "160000" && obj_type == "commit" {
+                let clean_sha = validate_git_commit_sha(obj_sha)?.to_string();
+                let clean_path = sanitize_relative_subpath(raw_path)?;
+                gitlinks.push((clean_path, clean_sha));
+            }
+        }
+        gitlinks.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(gitlinks)
+    }
+
+    fn git_commit_exists(repo_dir: &Path, commit_sha: &str) -> bool {
+        let spec = format!("{commit_sha}^{{commit}}");
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo_dir)
+            .args(["cat-file", "-e", &spec])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    fn resolve_cached_submodule_repo(
+        repo_workspace: &Path,
+        sub_name: Option<&str>,
+        sub_path: &Path,
+        pinned_sha: &str,
+    ) -> Option<PathBuf> {
+        let local_sub = repo_workspace.join(sub_path);
+        if ensure_no_symlink_components(repo_workspace, sub_path).is_ok()
+            && local_sub.is_dir()
+            && git_commit_exists(&local_sub, pinned_sha)
+        {
+            return Some(local_sub);
+        }
+
+        let mut module_names = Vec::new();
+        if let Some(name) = sub_name {
+            module_names.push(name.to_string());
+        }
+        let path_str = sub_path.to_string_lossy().into_owned();
+        if !module_names.iter().any(|existing| existing == &path_str) {
+            module_names.push(path_str);
+        }
+
+        for mod_name in module_names {
+            let rel_mod = format!("modules/{mod_name}");
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo_workspace)
+                .args(["rev-parse", "--git-path", &rel_mod])
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                continue;
+            }
+            let raw_mod_path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if raw_mod_path.is_empty() {
+                continue;
+            }
+            let candidate = if Path::new(&raw_mod_path).is_absolute() {
+                PathBuf::from(raw_mod_path)
+            } else {
+                repo_workspace.join(raw_mod_path)
+            };
+            if candidate.is_dir() && git_commit_exists(&candidate, pinned_sha) {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    fn fetch_submodule_commit_to_bare_repo(
+        resolved_url: &str,
+        pinned_sha: &str,
+        bare_dir: &Path,
+    ) -> Result<(), String> {
+        let init_out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .arg("-C")
+            .arg(bare_dir)
+            .args(["init", "--bare"])
+            .output()
+            .map_err(|e| format!("Failed spawning git init --bare for submodule fetch: {e}"))?;
+        if !init_out.status.success() {
+            return Err(format!(
+                "git init --bare failed for submodule fetch: {}",
+                tail_command_output(&init_out.stderr)
+            ));
+        }
+
+        let _ = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .arg("-C")
+            .arg(bare_dir)
+            .args(["remote", "add", "origin", resolved_url])
+            .output();
+
+        let shallow_out = std::process::Command::new("git")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .arg("-C")
+            .arg(bare_dir)
+            .args([
+                "-c",
+                "protocol.file.allow=always",
+                "fetch",
+                "--depth",
+                "1",
+                "--",
+                resolved_url,
+                pinned_sha,
+            ])
+            .output();
+        if shallow_out.is_ok_and(|o| o.status.success()) && git_commit_exists(bare_dir, pinned_sha)
+        {
+            return Ok(());
+        }
+
+        let full_out = std::process::Command::new("git")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .arg("-C")
+            .arg(bare_dir)
+            .args([
+                "-c",
+                "protocol.file.allow=always",
+                "fetch",
+                "--",
+                resolved_url,
+                "+refs/heads/*:refs/heads/*",
+                "+refs/tags/*:refs/tags/*",
+            ])
+            .output()
+            .map_err(|e| format!("Failed fetching submodule '{resolved_url}': {e}"))?;
+        if !full_out.status.success() {
+            return Err(format!(
+                "git fetch failed for submodule '{resolved_url}' at '{pinned_sha}': {}",
+                tail_command_output(&full_out.stderr)
+            ));
+        }
+        if !git_commit_exists(bare_dir, pinned_sha) {
+            return Err(format!(
+                "Pinned submodule commit '{pinned_sha}' not found in '{resolved_url}'"
+            ));
+        }
+        Ok(())
+    }
+
+    fn materialize_submodules(
+        repo_workspace: &Path,
+        sha: &str,
+        dest_dir: &Path,
+        depth: usize,
+    ) -> Result<(), String> {
+        let gitmodules_rel = Path::new(".gitmodules");
+        ensure_no_symlink_components(dest_dir, gitmodules_rel)?;
+        let gitmodules_path = dest_dir.join(gitmodules_rel);
+        if !ensure_non_symlink_regular_file(&gitmodules_path, ".gitmodules")? {
+            return Ok(());
+        }
+
+        let gitlinks = list_gitlinks_at_commit(repo_workspace, sha)?;
+        if gitlinks.is_empty() {
+            return Ok(());
+        }
+        let gitmodules = parse_gitmodules_entries(&gitmodules_path)?;
+
+        for (clean_sub_path, pinned_sha) in gitlinks {
+            ensure_no_symlink_components(dest_dir, &clean_sub_path)?;
+            let sub_dest = dest_dir.join(&clean_sub_path);
+            std::fs::create_dir_all(&sub_dest).map_err(|e| {
+                format!(
+                    "Failed creating submodule directory '{}': {e}",
+                    sub_dest.display()
+                )
+            })?;
+
+            let mod_meta = gitmodules.get(&clean_sub_path);
+            let sub_name = mod_meta.map(|(n, _)| n.as_str());
+            if let Some(local_repo) = resolve_cached_submodule_repo(
+                repo_workspace,
+                sub_name,
+                &clean_sub_path,
+                &pinned_sha,
+            ) {
+                materialize_git_commit_to_dir_recursive(
+                    &local_repo,
+                    &pinned_sha,
+                    &sub_dest,
+                    depth + 1,
+                )?;
+                continue;
+            }
+
+            let raw_url = mod_meta.and_then(|(_, u)| u.as_deref()).ok_or_else(|| {
+                format!(
+                    "Submodule '{}' at '{}' has no URL in .gitmodules and is not cached locally",
+                    clean_sub_path.display(),
+                    pinned_sha
+                )
+            })?;
+            let resolved_url = resolve_submodule_url(repo_workspace, raw_url)?;
+            let ephem_bare = EphemeralCheckoutDir::create()?;
+            fetch_submodule_commit_to_bare_repo(&resolved_url, &pinned_sha, ephem_bare.path())?;
+            materialize_git_commit_to_dir_recursive(
+                ephem_bare.path(),
+                &pinned_sha,
+                &sub_dest,
+                depth + 1,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn materialize_git_commit_to_dir_recursive(
+        repo_workspace: &Path,
+        commit_sha: &str,
+        dest_dir: &Path,
+        depth: usize,
+    ) -> Result<(), String> {
+        if depth > MAX_SUBMODULE_RECURSION_DEPTH {
+            return Err(format!(
+                "Exceeded maximum git submodule recursion depth ({MAX_SUBMODULE_RECURSION_DEPTH})"
+            ));
+        }
+        let sha = validate_git_commit_sha(commit_sha)?;
 
         let output = std::process::Command::new("git")
             .arg("-C")
@@ -3844,7 +4315,16 @@ mod post_ci_cd {
                 tail_command_output(&output.stderr)
             ));
         }
-        unpack_tar_bytes_safely(&output.stdout, dest_dir)
+        unpack_tar_bytes_safely(&output.stdout, dest_dir)?;
+        materialize_submodules(repo_workspace, sha, dest_dir, depth)
+    }
+
+    pub(super) fn materialize_git_commit_to_dir(
+        repo_workspace: &Path,
+        commit_sha: &str,
+        dest_dir: &Path,
+    ) -> Result<(), String> {
+        materialize_git_commit_to_dir_recursive(repo_workspace, commit_sha, dest_dir, 0)
     }
 
     fn materialize_static_web_bundle(
@@ -3858,10 +4338,11 @@ mod post_ci_cd {
                 if !checkout_dir.join("Trunk.toml").is_file() {
                     return Err(first_err);
                 }
+                let abs_target_dir = absolutize_path(target_dir)?;
                 let out = std::process::Command::new("trunk")
                     .current_dir(checkout_dir)
                     .args(["build", "--release"])
-                    .env("CARGO_TARGET_DIR", target_dir)
+                    .env("CARGO_TARGET_DIR", abs_target_dir)
                     .env("CARGO_BUILD_JOBS", "2")
                     .output()
                     .map_err(|e| {
@@ -3881,23 +4362,64 @@ mod post_ci_cd {
         }
     }
 
-    fn discover_cargo_bin_targets(checkout_dir: &Path) -> (Vec<String>, bool) {
-        let Ok(out) = std::process::Command::new("cargo")
-            .current_dir(checkout_dir)
-            .args(["metadata", "--no-deps", "--format-version", "1"])
+    fn run_cargo_metadata_json(manifest_path: &Path) -> Result<serde_json::Value, String> {
+        let cargo_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+        let out = std::process::Command::new("cargo")
+            .current_dir(cargo_dir)
+            .arg("metadata")
+            .arg("--manifest-path")
+            .arg(manifest_path)
+            .args(["--no-deps", "--format-version", "1"])
             .output()
-        else {
-            return (Vec::new(), false);
-        };
+            .map_err(|e| {
+                format!(
+                    "Failed spawning cargo metadata for '{}': {e}",
+                    manifest_path.display()
+                )
+            })?;
         if !out.status.success() {
-            return (Vec::new(), false);
+            return Err(format!(
+                "cargo metadata failed for '{}' ({}): {}",
+                manifest_path.display(),
+                out.status,
+                tail_command_output(&out.stderr)
+            ));
         }
-        let Ok(meta) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).map_err(|e| {
+            format!(
+                "Invalid JSON from cargo metadata for '{}': {e}",
+                manifest_path.display()
+            )
+        })
+    }
+
+    fn discover_cargo_bin_targets(cargo_dir: &Path) -> (Vec<String>, bool) {
+        let manifest_path = cargo_dir.join("Cargo.toml");
+        let Ok(meta) = run_cargo_metadata_json(&manifest_path) else {
             return (Vec::new(), false);
         };
+        let member_ids: HashSet<String> = meta
+            .get("workspace_members")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|id| id.as_str().map(ToOwned::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut bin_names = Vec::new();
+        let mut package_count = 0usize;
         if let Some(packages) = meta.get("packages").and_then(|v| v.as_array()) {
             for pkg in packages {
+                if !member_ids.is_empty()
+                    && !pkg
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|id| member_ids.contains(id))
+                {
+                    continue;
+                }
+                package_count += 1;
                 if let Some(targets) = pkg.get("targets").and_then(|v| v.as_array()) {
                     for target in targets {
                         let is_bin = target
@@ -3916,15 +4438,14 @@ mod post_ci_cd {
         let is_virtual_workspace = meta
             .get("resolve")
             .and_then(|r| r.get("root"))
-            .is_some_and(serde_json::Value::is_null);
+            .is_some_and(serde_json::Value::is_null)
+            || package_count > 1
+            || std::fs::read_to_string(&manifest_path).is_ok_and(|raw| !raw.contains("[package]"));
         (bin_names, is_virtual_workspace)
     }
 
-    fn select_cargo_bin_target(
-        checkout_dir: &Path,
-        candidates: &[String],
-    ) -> (Option<String>, bool) {
-        let (bin_names, is_virtual_workspace) = discover_cargo_bin_targets(checkout_dir);
+    fn select_cargo_bin_target(cargo_dir: &Path, candidates: &[String]) -> (Option<String>, bool) {
+        let (bin_names, is_virtual_workspace) = discover_cargo_bin_targets(cargo_dir);
         let matched = candidates
             .iter()
             .find(|cand| bin_names.iter().any(|b| b == *cand))
@@ -3939,21 +4460,43 @@ mod post_ci_cd {
         (matched, is_virtual_workspace)
     }
 
+    fn select_cargo_workspace_for_binary(
+        cargo_ws_dirs: &[PathBuf],
+        candidates: &[String],
+    ) -> PathBuf {
+        for ws_dir in cargo_ws_dirs {
+            if select_cargo_bin_target(ws_dir, candidates).0.is_some() {
+                return ws_dir.clone();
+            }
+        }
+        for ws_dir in cargo_ws_dirs {
+            if !discover_cargo_bin_targets(ws_dir).0.is_empty() {
+                return ws_dir.clone();
+            }
+        }
+        cargo_ws_dirs[0].clone()
+    }
+
     fn build_and_package_rust_binary(
         checkout_dir: &Path,
+        cargo_dir: &Path,
         target_dir: &Path,
         repo_name: &str,
         summary: &CdManifestSummary,
         expected_arch: Option<ExpectedElfArch>,
     ) -> Result<PackagedArtifact, String> {
         let candidates = candidate_binary_names(summary, repo_name);
-        let (matched_bin, is_virtual_workspace) =
-            select_cargo_bin_target(checkout_dir, &candidates);
+        let (matched_bin, is_virtual_workspace) = select_cargo_bin_target(cargo_dir, &candidates);
+        let abs_target_dir = absolutize_path(target_dir)?;
+        let manifest_path = cargo_dir.join("Cargo.toml");
 
         let mut cmd = std::process::Command::new("cargo");
-        cmd.current_dir(checkout_dir)
-            .args(["build", "--release"])
-            .env("CARGO_TARGET_DIR", target_dir)
+        cmd.current_dir(cargo_dir)
+            .arg("build")
+            .arg("--manifest-path")
+            .arg(&manifest_path)
+            .arg("--release")
+            .env("CARGO_TARGET_DIR", &abs_target_dir)
             .env("CARGO_BUILD_JOBS", "2");
         if let Some(triple) = cross_target_triple(expected_arch) {
             cmd.args(["--target", triple]);
@@ -3969,68 +4512,170 @@ mod post_ci_cd {
         let output = cmd.output().map_err(|e| {
             format!(
                 "Failed spawning cargo build --release in '{}': {e}",
-                checkout_dir.display()
+                cargo_dir.display()
             )
         })?;
         if !output.status.success() {
             return Err(format!(
                 "cargo build --release failed in '{}' (status {}): {}",
-                checkout_dir.display(),
+                cargo_dir.display(),
                 output.status,
                 tail_command_output(&output.stderr)
             ));
         }
 
-        resolve_binary_artifact_in_dirs(checkout_dir, target_dir, repo_name, summary)
+        resolve_binary_artifact_in_dirs(checkout_dir, &abs_target_dir, repo_name, summary)
     }
 
-    pub(super) fn discover_smoke_test_stems(checkout_dir: &Path) -> Result<Vec<String>, String> {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct SmokeTestTarget {
+        stem: String,
+        manifest_path: Option<PathBuf>,
+        package_name: Option<String>,
+    }
+
+    fn is_valid_smoke_stem(stem: &str) -> bool {
+        stem.starts_with("smoke_")
+            && stem.len() > "smoke_".len()
+            && stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    }
+
+    fn discover_smoke_test_targets(checkout_dir: &Path) -> Result<Vec<SmokeTestTarget>, String> {
+        let mut by_stem: BTreeMap<String, SmokeTestTarget> = BTreeMap::new();
+
         let tests_dir = checkout_dir.join("tests");
-        let Ok(dir_meta) = std::fs::symlink_metadata(&tests_dir) else {
-            return Ok(Vec::new());
-        };
-        if dir_meta.file_type().is_symlink() {
-            return Err(format!(
-                "Refusing symlink tests directory '{}'",
-                tests_dir.display()
-            ));
-        }
-        if !dir_meta.is_dir() {
-            return Ok(Vec::new());
-        }
-
-        let mut entries: Vec<_> = std::fs::read_dir(&tests_dir)
-            .map_err(|e| format!("Failed reading '{}': {e}", tests_dir.display()))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("Failed listing '{}': {e}", tests_dir.display()))?;
-        entries.sort_by_key(std::fs::DirEntry::file_name);
-
-        let mut stems = Vec::new();
-        for entry in entries {
-            let file_name = entry.file_name().to_string_lossy().into_owned();
-            let Some(stem) = file_name.strip_suffix(".rs") else {
-                continue;
-            };
-            if !stem.starts_with("smoke_")
-                || stem.len() <= "smoke_".len()
-                || !stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            {
-                continue;
-            }
-            let path = entry.path();
-            let meta = std::fs::symlink_metadata(&path)
-                .map_err(|e| format!("Failed to stat '{}': {e}", path.display()))?;
-            if meta.file_type().is_symlink() {
+        if let Ok(dir_meta) = std::fs::symlink_metadata(&tests_dir) {
+            if dir_meta.file_type().is_symlink() {
                 return Err(format!(
-                    "Refusing symlink smoke test source '{}'",
-                    path.display()
+                    "Refusing symlink tests directory '{}'",
+                    tests_dir.display()
                 ));
             }
-            if meta.is_file() {
-                stems.push(stem.to_string());
+            if dir_meta.is_dir() {
+                let mut entries: Vec<_> = std::fs::read_dir(&tests_dir)
+                    .map_err(|e| format!("Failed reading '{}': {e}", tests_dir.display()))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("Failed listing '{}': {e}", tests_dir.display()))?;
+                entries.sort_by_key(std::fs::DirEntry::file_name);
+
+                for entry in entries {
+                    let file_name = entry.file_name().to_string_lossy().into_owned();
+                    let Some(stem) = file_name.strip_suffix(".rs") else {
+                        continue;
+                    };
+                    if !is_valid_smoke_stem(stem) {
+                        continue;
+                    }
+                    let path = entry.path();
+                    let meta = std::fs::symlink_metadata(&path)
+                        .map_err(|e| format!("Failed to stat '{}': {e}", path.display()))?;
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "Refusing symlink smoke test source '{}'",
+                            path.display()
+                        ));
+                    }
+                    if meta.is_file() {
+                        by_stem.insert(
+                            stem.to_string(),
+                            SmokeTestTarget {
+                                stem: stem.to_string(),
+                                manifest_path: None,
+                                package_name: None,
+                            },
+                        );
+                    }
+                }
             }
         }
-        Ok(stems)
+
+        for ws_dir in discover_cargo_workspace_dirs(checkout_dir)? {
+            let manifest_path = ws_dir.join("Cargo.toml");
+            let meta = run_cargo_metadata_json(&manifest_path)?;
+            let member_ids: HashSet<String> = meta
+                .get("workspace_members")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|id| id.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let Some(packages) = meta.get("packages").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for pkg in packages {
+                if !member_ids.is_empty()
+                    && !pkg
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|id| member_ids.contains(id))
+                {
+                    continue;
+                }
+                let Some(pkg_name) = pkg.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let Some(targets) = pkg.get("targets").and_then(|v| v.as_array()) else {
+                    continue;
+                };
+                for target in targets {
+                    let is_integration_test = target
+                        .get("kind")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|kinds| kinds.len() == 1 && kinds[0].as_str() == Some("test"));
+                    if !is_integration_test {
+                        continue;
+                    }
+                    let Some(stem) = target.get("name").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    if !is_valid_smoke_stem(stem) {
+                        continue;
+                    }
+                    if let Some(src_path) = target.get("src_path").and_then(|v| v.as_str()) {
+                        let src = Path::new(src_path);
+                        if let Ok(rel) = src.strip_prefix(checkout_dir) {
+                            ensure_no_symlink_components(checkout_dir, rel)?;
+                        }
+                        if !ensure_non_symlink_regular_file(src, "smoke test source")? {
+                            return Err(format!(
+                                "Smoke test source '{}' for '{stem}' is missing",
+                                src.display()
+                            ));
+                        }
+                    }
+                    if let Some(existing) = by_stem.get(stem) {
+                        if existing.manifest_path.is_some()
+                            && (existing.manifest_path.as_ref() != Some(&manifest_path)
+                                || existing.package_name.as_deref() != Some(pkg_name))
+                        {
+                            return Err(format!(
+                                "Duplicate workspace smoke_* test target '{stem}' across packages"
+                            ));
+                        }
+                    }
+                    by_stem.insert(
+                        stem.to_string(),
+                        SmokeTestTarget {
+                            stem: stem.to_string(),
+                            manifest_path: Some(manifest_path.clone()),
+                            package_name: Some(pkg_name.to_string()),
+                        },
+                    );
+                }
+            }
+        }
+
+        Ok(by_stem.into_values().collect())
+    }
+
+    #[cfg(test)]
+    pub(super) fn discover_smoke_test_stems(checkout_dir: &Path) -> Result<Vec<String>, String> {
+        Ok(discover_smoke_test_targets(checkout_dir)?
+            .into_iter()
+            .map(|target| target.stem)
+            .collect())
     }
 
     /// Parses Cargo `--message-format=json` lines to locate the compiled test executable
@@ -4136,25 +4781,38 @@ mod post_ci_cd {
 
     fn compile_and_package_smoke_tests(
         ctx: &CompiledSmokePackageCtx<'_>,
-        stems: &[String],
+        targets: &[SmokeTestTarget],
     ) -> Result<PackagedArtifact, String> {
+        let abs_target_dir = absolutize_path(ctx.target_dir)?;
         let mut homogeneous_machine = None;
-        let mut manifest_tests = Vec::with_capacity(stems.len());
-        let mut archive_entries = Vec::with_capacity(stems.len());
+        let mut manifest_tests = Vec::with_capacity(targets.len());
+        let mut archive_entries = Vec::with_capacity(targets.len());
 
-        for stem in stems {
+        for target in targets {
+            let stem = &target.stem;
+            let manifest_path = target.manifest_path.as_deref().ok_or_else(|| {
+                format!(
+                    "Smoke test '{stem}' found in tests/, but no Cargo.toml manifest was found to compile it"
+                )
+            })?;
+            let work_dir = manifest_path.parent().unwrap_or(ctx.checkout_dir);
             let mut cmd = std::process::Command::new("cargo");
-            cmd.current_dir(ctx.checkout_dir)
-                .args([
-                    "test",
-                    "--release",
-                    "--test",
-                    stem,
-                    "--no-run",
-                    "--message-format=json",
-                ])
-                .env("CARGO_TARGET_DIR", ctx.target_dir)
-                .env("CARGO_BUILD_JOBS", "2");
+            cmd.current_dir(work_dir)
+                .arg("test")
+                .arg("--manifest-path")
+                .arg(manifest_path);
+            if let Some(pkg) = target.package_name.as_deref() {
+                cmd.args(["-p", pkg]);
+            }
+            cmd.args([
+                "--release",
+                "--test",
+                stem,
+                "--no-run",
+                "--message-format=json",
+            ])
+            .env("CARGO_TARGET_DIR", &abs_target_dir)
+            .env("CARGO_BUILD_JOBS", "2");
             if let Some(triple) = cross_target_triple(ctx.expected_arch) {
                 cmd.args(["--target", triple]);
             }
@@ -4230,15 +4888,13 @@ mod post_ci_cd {
             });
         }
 
-        if !is_static_web_deployment(ctx.summary) {
-            for requested in &ctx.summary.integration_tests {
-                let trimmed = requested.trim();
-                if trimmed.starts_with("smoke_") && !stems.iter().any(|s| s == trimmed) {
-                    return Err(format!(
-                        "CD manifest for '{}' requires smoke test '{}', but no matching tests/{}.rs target was found",
-                        ctx.summary.service_name, trimmed, trimmed
-                    ));
-                }
+        for requested in &ctx.summary.integration_tests {
+            let trimmed = requested.trim();
+            if trimmed.starts_with("smoke_") && !targets.iter().any(|t| t.stem == trimmed) {
+                return Err(format!(
+                    "CD manifest for '{}' requires smoke test '{}', but no matching workspace smoke_* test target was found",
+                    ctx.summary.service_name, trimmed
+                ));
             }
         }
 
@@ -4275,7 +4931,7 @@ mod post_ci_cd {
         })
     }
 
-    fn package_it_archive_for_materialized_checkout(
+    fn package_it_archive_common(
         ctx: &CompiledSmokePackageCtx<'_>,
     ) -> Result<PackagedArtifact, String> {
         const IT_DIR_CANDIDATES: [&str; 6] = [
@@ -4335,20 +4991,29 @@ mod post_ci_cd {
             }
         }
 
-        let smoke_stems = discover_smoke_test_stems(ctx.checkout_dir)?;
-        if !smoke_stems.is_empty() && ctx.checkout_dir.join("Cargo.toml").is_file() {
-            return compile_and_package_smoke_tests(ctx, &smoke_stems);
+        if let Some(pkg) = discover_and_package_smoke_binaries(
+            ctx.checkout_dir,
+            ctx.summary,
+            ctx.expected_arch,
+            ctx.commit_sha,
+            ctx.artifact_sha256,
+        )? {
+            return Ok(pkg);
         }
 
-        let selects_custom_smoke = !is_static_web_deployment(ctx.summary)
-            && ctx
-                .summary
-                .integration_tests
-                .iter()
-                .any(|t| t.trim().starts_with("smoke_"));
+        let smoke_targets = discover_smoke_test_targets(ctx.checkout_dir)?;
+        if !smoke_targets.is_empty() {
+            return compile_and_package_smoke_tests(ctx, &smoke_targets);
+        }
+
+        let selects_custom_smoke = ctx
+            .summary
+            .integration_tests
+            .iter()
+            .any(|t| t.trim().starts_with("smoke_"));
         if selects_custom_smoke {
             return Err(format!(
-                "CD manifest for '{}' selects custom smoke tests {:?}, but no .mucd/it* files or tests/smoke_*.rs targets were found",
+                "CD manifest for '{}' selects custom smoke tests {:?}, but no .mucd/it* files or workspace smoke_* targets were found",
                 ctx.summary.service_name, ctx.summary.integration_tests
             ));
         }
@@ -4357,7 +5022,7 @@ mod post_ci_cd {
             service = %ctx.summary.service_name,
             commit = %ctx.commit_sha,
             workspace = %ctx.checkout_dir.display(),
-            "No .mucd/it* directory, it-manifest.json, or tests/smoke_*.rs targets found; packaging empty IT manifest fallback"
+            "No .mucd/it* directory, it-manifest.json, or workspace smoke_* targets found; packaging empty IT manifest fallback"
         );
 
         let gz_bytes = build_fallback_it_manifest_tar_gz(
@@ -4373,8 +5038,14 @@ mod post_ci_cd {
         })
     }
 
+    fn package_it_archive_for_materialized_checkout(
+        ctx: &CompiledSmokePackageCtx<'_>,
+    ) -> Result<PackagedArtifact, String> {
+        package_it_archive_common(ctx)
+    }
+
     /// Resolves and packages release + IT artifacts, preserving the prebuilt workspace
-    /// fast path and materializing `--no-checkout` Git workspaces via `git archive`.
+    /// fast path and materializing `--no-checkout` Git workspaces via `git archive` and submodules.
     pub(super) fn package_post_ci_artifacts(
         repo_workspace: &Path,
         repo_name: &str,
@@ -4398,12 +5069,16 @@ mod post_ci_cd {
         materialize_git_commit_to_dir(repo_workspace, commit_sha, ephemeral.path())?;
         let target_dir = resolve_release_target_dir(repo_workspace);
         let expected_arch = infer_target_arch_from_nodes(&summary.target_nodes);
+        let cargo_ws_dirs = discover_cargo_workspace_dirs(ephemeral.path())?;
 
         let binary = if is_static_web_deployment(summary) {
             materialize_static_web_bundle(ephemeral.path(), &target_dir, summary)?
-        } else if ephemeral.path().join("Cargo.toml").is_file() {
+        } else if !cargo_ws_dirs.is_empty() {
+            let candidates = candidate_binary_names(summary, repo_name);
+            let cargo_dir = select_cargo_workspace_for_binary(&cargo_ws_dirs, &candidates);
             build_and_package_rust_binary(
                 ephemeral.path(),
+                &cargo_dir,
                 &target_dir,
                 repo_name,
                 summary,
@@ -7996,5 +8671,691 @@ on_action:
         assert!(events[0].target_url.ends_with(&pr_job.id));
         assert_eq!(events[1].state, "success");
         assert!(events[1].target_url.ends_with(&pr_job.id));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_materialize_git_commit_to_dir_recursive_submodules_and_validation() {
+        let root = tempdir().unwrap();
+
+        // 1. Leaf submodule with v1 (pinned) and v2 (later unpinned) commits
+        let leaf_src = root.path().join("leaf-sub");
+        std::fs::create_dir_all(&leaf_src).unwrap();
+        std::fs::write(leaf_src.join("leaf.txt"), b"leaf-v1").unwrap();
+        run_isolated_git(&leaf_src, &["init", "-b", "main"]);
+        run_isolated_git(&leaf_src, &["config", "user.name", "CI Test"]);
+        run_isolated_git(&leaf_src, &["config", "user.email", "ci@example.invalid"]);
+        run_isolated_git(&leaf_src, &["add", "."]);
+        run_isolated_git(&leaf_src, &["commit", "-m", "leaf v1"]);
+        let leaf_v1 = run_isolated_git(&leaf_src, &["rev-parse", "HEAD"]);
+
+        std::fs::write(leaf_src.join("leaf.txt"), b"leaf-v2-newer").unwrap();
+        run_isolated_git(&leaf_src, &["add", "."]);
+        run_isolated_git(&leaf_src, &["commit", "-m", "leaf v2"]);
+
+        // 2. Middle submodule containing nested leaf submodule pinned at leaf_v1
+        let mid_src = root.path().join("mid-sub");
+        std::fs::create_dir_all(&mid_src).unwrap();
+        std::fs::write(mid_src.join("mid.txt"), b"mid-v1").unwrap();
+        run_isolated_git(&mid_src, &["init", "-b", "main"]);
+        run_isolated_git(&mid_src, &["config", "user.name", "CI Test"]);
+        run_isolated_git(&mid_src, &["config", "user.email", "ci@example.invalid"]);
+        let add_leaf = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .arg("-C")
+            .arg(&mid_src)
+            .args([
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                leaf_src.to_str().unwrap(),
+                "nested/leaf",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            add_leaf.status.success(),
+            "submodule add leaf failed: {}",
+            String::from_utf8_lossy(&add_leaf.stderr)
+        );
+        run_isolated_git(&mid_src.join("nested/leaf"), &["checkout", &leaf_v1]);
+        run_isolated_git(&mid_src, &["add", "."]);
+        run_isolated_git(&mid_src, &["commit", "-m", "mid with pinned leaf v1"]);
+
+        // 3. Superproject containing mid_src at code/mid
+        let super_src = root.path().join("super-repo");
+        std::fs::create_dir_all(&super_src).unwrap();
+        std::fs::write(super_src.join("README.md"), b"superproject").unwrap();
+        run_isolated_git(&super_src, &["init", "-b", "main"]);
+        run_isolated_git(&super_src, &["config", "user.name", "CI Test"]);
+        run_isolated_git(&super_src, &["config", "user.email", "ci@example.invalid"]);
+        let add_mid = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .arg("-C")
+            .arg(&super_src)
+            .args([
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                mid_src.to_str().unwrap(),
+                "code/mid",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            add_mid.status.success(),
+            "submodule add mid failed: {}",
+            String::from_utf8_lossy(&add_mid.stderr)
+        );
+        run_isolated_git(&super_src, &["add", "."]);
+        run_isolated_git(
+            &super_src,
+            &["commit", "-m", "super with nested submodules"],
+        );
+        let super_sha = run_isolated_git(&super_src, &["rev-parse", "HEAD"]);
+
+        // 4. --no-checkout clone has neither working tree nor local submodule cache
+        let no_checkout_ws = root.path().join("no-checkout-super");
+        let clone_out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .args([
+                "clone",
+                "--no-checkout",
+                super_src.to_str().unwrap(),
+                no_checkout_ws.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(clone_out.status.success());
+        assert!(!no_checkout_ws.join("code/mid").exists());
+
+        let dest = root.path().join("materialized");
+        std::fs::create_dir_all(&dest).unwrap();
+        post_ci_cd::materialize_git_commit_to_dir(&no_checkout_ws, &super_sha, &dest).unwrap();
+
+        assert_eq!(
+            std::fs::read(dest.join("README.md")).unwrap(),
+            b"superproject"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("code/mid/mid.txt")).unwrap(),
+            b"mid-v1"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("code/mid/nested/leaf/leaf.txt")).unwrap(),
+            b"leaf-v1"
+        );
+
+        // 5. Reject traversal path in .gitmodules
+        std::fs::write(
+            super_src.join(".gitmodules"),
+            "[submodule \"escape\"]\n\tpath = ../escape\n\turl = https://example.invalid/escape.git\n",
+        )
+        .unwrap();
+        run_isolated_git(&super_src, &["add", ".gitmodules"]);
+        run_isolated_git(&super_src, &["commit", "-m", "bad gitmodules path"]);
+        let bad_sha = run_isolated_git(&super_src, &["rev-parse", "HEAD"]);
+        let bad_dest = root.path().join("bad-dest");
+        std::fs::create_dir_all(&bad_dest).unwrap();
+        let err =
+            post_ci_cd::materialize_git_commit_to_dir(&super_src, &bad_sha, &bad_dest).unwrap_err();
+        assert!(
+            err.contains("traversal") || err.contains("disallowed"),
+            "expected traversal error, got: {err}"
+        );
+
+        // 6. Reject pre-existing symlink at submodule destination path
+        #[cfg(unix)]
+        {
+            let sym_dest = root.path().join("sym-dest");
+            std::fs::create_dir_all(sym_dest.join("code")).unwrap();
+            let outside = root.path().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, sym_dest.join("code/mid")).unwrap();
+            let sym_err =
+                post_ci_cd::materialize_git_commit_to_dir(&no_checkout_ws, &super_sha, &sym_dest)
+                    .unwrap_err();
+            assert!(
+                sym_err.contains("symlink"),
+                "expected symlink error, got: {sym_err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn test_trigger_post_ci_cd_pipeline_no_checkout_submodule_and_nested_code_workspace() {
+        use std::collections::BTreeMap;
+        use std::io::Read as _;
+
+        let root = tempdir().unwrap();
+
+        // Submodule crate: code/greeter
+        let greeter_src = root.path().join("greeter-sub");
+        std::fs::create_dir_all(greeter_src.join("src")).unwrap();
+        std::fs::write(
+            greeter_src.join("Cargo.toml"),
+            "[package]\nname = \"nested-greeter\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            greeter_src.join("src/lib.rs"),
+            "pub fn greeting() -> &'static str { \"hello-from-submodule\" }\n",
+        )
+        .unwrap();
+        run_isolated_git(&greeter_src, &["init", "-b", "main"]);
+        run_isolated_git(&greeter_src, &["config", "user.name", "CI Test"]);
+        run_isolated_git(
+            &greeter_src,
+            &["config", "user.email", "ci@example.invalid"],
+        );
+        run_isolated_git(&greeter_src, &["add", "."]);
+        run_isolated_git(&greeter_src, &["commit", "-m", "initial greeter"]);
+
+        // Superproject with code/Cargo.toml workspace + .muci/mu-ci.yml working_dir: "code"
+        let super_src = root.path().join("super-nested-bin");
+        std::fs::create_dir_all(super_src.join(".muci")).unwrap();
+        std::fs::create_dir_all(super_src.join("code/app/src")).unwrap();
+        std::fs::create_dir_all(super_src.join("code/smoke/tests")).unwrap();
+        std::fs::write(
+            super_src.join(".muci/mu-ci.yml"),
+            "version: \"3\"\nname: \"nested\"\ncd:\n  enabled: true\n  service: \"nested-svc\"\ntasks:\n  build-task:\n    tool: \"cargo-build\"\n    working_dir: \"code\"\n    args: [\"--workspace\"]\nstages: []\non_action: {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            super_src.join("code/Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"greeter\", \"app\", \"smoke\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            super_src.join("code/app/Cargo.toml"),
+            "[package]\nname = \"nested-svc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nnested-greeter = { path = \"../greeter\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            super_src.join("code/app/src/main.rs"),
+            "fn main() { println!(\"{}\", nested_greeter::greeting()); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            super_src.join("code/smoke/Cargo.toml"),
+            "[package]\nname = \"nested-smoke\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nnested-greeter = { path = \"../greeter\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            super_src.join("code/smoke/tests/smoke_nested_app.rs"),
+            "#[test]\nfn smoke_ok() {\n    assert_eq!(nested_greeter::greeting(), \"hello-from-submodule\");\n}\n",
+        )
+        .unwrap();
+
+        run_isolated_git(&super_src, &["init", "-b", "main"]);
+        run_isolated_git(&super_src, &["config", "user.name", "CI Test"]);
+        run_isolated_git(&super_src, &["config", "user.email", "ci@example.invalid"]);
+        let add_sub = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .arg("-C")
+            .arg(&super_src)
+            .args([
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                greeter_src.to_str().unwrap(),
+                "code/greeter",
+            ])
+            .output()
+            .unwrap();
+        assert!(add_sub.status.success());
+        run_isolated_git(&super_src, &["add", "."]);
+        run_isolated_git(
+            &super_src,
+            &["commit", "-m", "nested workspace + submodule"],
+        );
+        let sha = run_isolated_git(&super_src, &["rev-parse", "HEAD"]);
+
+        let no_checkout_ws = root.path().join("no-checkout-nested");
+        let clone_out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .args([
+                "clone",
+                "--no-checkout",
+                super_src.to_str().unwrap(),
+                no_checkout_ws.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(clone_out.status.success());
+        assert!(!no_checkout_ws.join("code").exists());
+
+        let (base_url, captured_reg, captured_deploy) =
+            spawn_mock_post_ci_registry_and_cd_server("bundle-nested-001").await;
+        let job = Job {
+            id: "job-nested-ws".to_string(),
+            event_type: "push".to_string(),
+            repo_name: "LMA1980/nested-svc".to_string(),
+            clone_url: super_src.display().to_string(),
+            commit_sha: sha.clone(),
+            ref_name: "refs/heads/main".to_string(),
+            sender: "LMA1980".to_string(),
+            pr_number: None,
+            queued_at: Utc::now(),
+        };
+        let ok = trigger_post_ci_cd_pipeline_with_endpoints(
+            &job,
+            &no_checkout_ws,
+            Some(&base_url),
+            Some(&base_url),
+            Some("test-cd-token"),
+        )
+        .await;
+        assert!(
+            ok,
+            "expected nested code/Cargo.toml + submodule packaging to succeed"
+        );
+
+        let reg_calls = captured_reg.lock().unwrap().clone();
+        assert_eq!(reg_calls.len(), 1);
+        let parts = &reg_calls[0].1;
+        assert_eq!(parts["service_name"].1, b"nested-svc");
+        assert_eq!(parts["binary"].0.as_deref(), Some("nested-svc"));
+        assert!(!parts["binary"].1.is_empty());
+
+        let mut it_entries: BTreeMap<String, (u32, Vec<u8>)> = BTreeMap::new();
+        let mut it_archive = tar::Archive::new(flate2::read::GzDecoder::new(
+            parts["it_archive"].1.as_slice(),
+        ));
+        for entry in it_archive.entries().unwrap() {
+            let mut e = entry.unwrap();
+            let path = e.path().unwrap().display().to_string();
+            let mode = e.header().mode().unwrap() & 0o777;
+            let mut buf = Vec::new();
+            e.read_to_end(&mut buf).unwrap();
+            it_entries.insert(path, (mode, buf));
+        }
+        let manifest: post_ci_cd::ItManifestJson =
+            serde_json::from_slice(&it_entries["manifest.json"].1).unwrap();
+        assert_eq!(manifest.tests.len(), 1);
+        assert_eq!(manifest.tests[0].name, "smoke_nested_app");
+        assert_eq!(manifest.tests[0].command, "bin/smoke_nested_app");
+        assert_eq!(it_entries["bin/smoke_nested_app"].0, 0o755);
+
+        let deploy_calls = captured_deploy.lock().unwrap().clone();
+        assert_eq!(deploy_calls.len(), 1);
+        assert_eq!(deploy_calls[0].2["service"], "nested-svc");
+        assert_eq!(deploy_calls[0].2["git_commit"], sha);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_resolve_binary_artifact_prebuilt_code_target_and_working_dir() {
+        // 1. Prebuilt code/target/release/<bin> and code/target/release/deps/smoke_*
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("code/src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("code/smoke/tests")).unwrap();
+        std::fs::create_dir_all(dir.path().join("code/target/release/deps")).unwrap();
+        std::fs::write(
+            dir.path().join("code/Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\".\", \"smoke\"]\n\n[package]\nname = \"code-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("code/src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            dir.path().join("code/smoke/Cargo.toml"),
+            "[package]\nname = \"code-smoke\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("code/smoke/tests/smoke_code_ws.rs"),
+            "#[test]\nfn ok() {}\n",
+        )
+        .unwrap();
+
+        let elf_bin = make_test_elf_header(0x003E);
+        std::fs::write(dir.path().join("code/target/release/code-app"), &elf_bin).unwrap();
+        std::fs::write(
+            dir.path()
+                .join("code/target/release/deps/smoke_code_ws-0123456789abcdef"),
+            &elf_bin,
+        )
+        .unwrap();
+
+        assert_eq!(
+            post_ci_cd::discover_smoke_test_stems(dir.path()).unwrap(),
+            vec!["smoke_code_ws".to_string()]
+        );
+
+        let summary = post_ci_cd::parse_cd_manifest_summary(
+            "version: \"1\"\nservice: \"code-svc\"\n",
+            "LMA1980/code-svc",
+        );
+        let (bin_pkg, it_pkg) = post_ci_cd::package_post_ci_artifacts(
+            dir.path(),
+            "LMA1980/code-svc",
+            "deadbeef0011",
+            &summary,
+        )
+        .unwrap();
+        assert_eq!(bin_pkg.filename, "code-app");
+        assert_eq!(bin_pkg.bytes, elf_bin);
+        assert_eq!(it_pkg.filename, "code-svc-it.tar.gz");
+
+        // 2. Custom working_dir in .muci/mu-ci.yml -> <working_dir>/target/release/<bin>
+        let wd_dir = tempdir().unwrap();
+        std::fs::create_dir_all(wd_dir.path().join(".muci")).unwrap();
+        std::fs::create_dir_all(wd_dir.path().join("services/worker/src")).unwrap();
+        std::fs::create_dir_all(wd_dir.path().join("services/worker/target/release")).unwrap();
+        std::fs::write(
+            wd_dir.path().join(".muci/mu-ci.yml"),
+            "version: \"3\"\nname: \"wd\"\ntasks:\n  build-task:\n    tool: \"cargo-build\"\n    working_dir: \"services/worker\"\n    args: [\"--release\"]\nstages: []\non_action: {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            wd_dir.path().join("services/worker/Cargo.toml"),
+            "[package]\nname = \"custom-wd-bin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            wd_dir.path().join("services/worker/src/main.rs"),
+            "fn main() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            wd_dir
+                .path()
+                .join("services/worker/target/release/custom-wd-bin"),
+            &elf_bin,
+        )
+        .unwrap();
+
+        let wd_summary = post_ci_cd::parse_cd_manifest_summary(
+            "version: \"1\"\nservice: \"wd-svc\"\n",
+            "LMA1980/wd-svc",
+        );
+        let wd_bin =
+            post_ci_cd::resolve_and_package_artifact(wd_dir.path(), "LMA1980/wd-svc", &wd_summary)
+                .unwrap();
+        assert_eq!(wd_bin.filename, "custom-wd-bin");
+        assert_eq!(wd_bin.bytes, elf_bin);
+
+        // 3. Explicit working_dir: "." in .muci/mu-ci.yml resolves cleanly to workspace root
+        let dot_dir = tempdir().unwrap();
+        std::fs::create_dir_all(dot_dir.path().join(".muci")).unwrap();
+        std::fs::create_dir_all(dot_dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dot_dir.path().join("target/release")).unwrap();
+        std::fs::write(
+            dot_dir.path().join(".muci/mu-ci.yml"),
+            "version: \"3\"\nname: \"dot\"\ntasks:\n  build-task:\n    tool: \"cargo-build\"\n    working_dir: \".\"\n    args: [\"--release\"]\nstages: []\non_action: {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dot_dir.path().join("Cargo.toml"),
+            "[package]\nname = \"dot-bin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(dot_dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(dot_dir.path().join("target/release/dot-bin"), &elf_bin).unwrap();
+        let dot_summary = post_ci_cd::parse_cd_manifest_summary(
+            "version: \"1\"\nservice: \"dot-svc\"\n",
+            "LMA1980/dot-svc",
+        );
+        let dot_bin = post_ci_cd::resolve_and_package_artifact(
+            dot_dir.path(),
+            "LMA1980/dot-svc",
+            &dot_summary,
+        )
+        .unwrap();
+        assert_eq!(dot_bin.filename, "dot-bin");
+        assert_eq!(dot_bin.bytes, elf_bin);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn test_trigger_post_ci_cd_pipeline_static_web_superproject_with_nested_smoke_tests() {
+        use std::collections::BTreeMap;
+        use std::io::Read as _;
+
+        let root = tempdir().unwrap();
+
+        // Submodule code/protocol
+        let proto_src = root.path().join("proto-sub");
+        std::fs::create_dir_all(proto_src.join("src")).unwrap();
+        std::fs::write(
+            proto_src.join("Cargo.toml"),
+            "[package]\nname = \"web-proto\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proto_src.join("src/lib.rs"),
+            "pub const PROTOCOL_VER: u32 = 10;\n",
+        )
+        .unwrap();
+        run_isolated_git(&proto_src, &["init", "-b", "main"]);
+        run_isolated_git(&proto_src, &["config", "user.name", "CI Test"]);
+        run_isolated_git(&proto_src, &["config", "user.email", "ci@example.invalid"]);
+        run_isolated_git(&proto_src, &["add", "."]);
+        run_isolated_git(&proto_src, &["commit", "-m", "initial web-proto"]);
+
+        // Static web superproject with dist/, .mucd/mu-cd.yml, .muci/mu-ci.yml, and code/smoke
+        let web_src = root.path().join("mu-console-super");
+        std::fs::create_dir_all(web_src.join(".mucd")).unwrap();
+        std::fs::create_dir_all(web_src.join(".muci")).unwrap();
+        std::fs::create_dir_all(web_src.join("dist")).unwrap();
+        std::fs::create_dir_all(web_src.join("code/smoke/tests")).unwrap();
+        std::fs::write(
+            web_src.join(".mucd/mu-cd.yml"),
+            "version: \"1\"\nservice: \"mu-console\"\nintegration_tests: \"all\"\ntarget_nodes:\n  - \"node-a\"\ndeployment:\n  web_root: \"/var/www/mu-console\"\n  artifact: \"dist\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            web_src.join(".muci/mu-ci.yml"),
+            "version: \"3\"\nname: \"mu-console\"\ntasks:\n  test-task:\n    tool: \"cargo-test\"\n    working_dir: \"code\"\n    args: [\"--workspace\"]\nstages: []\non_action: {}\n",
+        )
+        .unwrap();
+        std::fs::write(web_src.join("dist/index.html"), b"<html>mu-console</html>").unwrap();
+        std::fs::write(web_src.join("dist/app.wasm"), b"\x00asm\x01\x00\x00\x00").unwrap();
+        std::fs::write(
+            web_src.join("code/Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"protocol\", \"smoke\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            web_src.join("code/smoke/Cargo.toml"),
+            "[package]\nname = \"mu-console-smoke\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nweb-proto = { path = \"../protocol\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            web_src.join("code/smoke/tests/smoke_mu_console.rs"),
+            "#[test]\nfn smoke_static_web_ok() {\n    assert_eq!(web_proto::PROTOCOL_VER, 10);\n}\n",
+        )
+        .unwrap();
+
+        run_isolated_git(&web_src, &["init", "-b", "main"]);
+        run_isolated_git(&web_src, &["config", "user.name", "CI Test"]);
+        run_isolated_git(&web_src, &["config", "user.email", "ci@example.invalid"]);
+        let add_proto = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .arg("-C")
+            .arg(&web_src)
+            .args([
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                proto_src.to_str().unwrap(),
+                "code/protocol",
+            ])
+            .output()
+            .unwrap();
+        assert!(add_proto.status.success());
+        run_isolated_git(&web_src, &["add", "."]);
+        run_isolated_git(&web_src, &["commit", "-m", "mu-console static web + smoke"]);
+        let sha = run_isolated_git(&web_src, &["rev-parse", "HEAD"]);
+
+        let no_checkout_ws = root.path().join("no-checkout-mu-console");
+        let clone_out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .args([
+                "clone",
+                "--no-checkout",
+                web_src.to_str().unwrap(),
+                no_checkout_ws.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(clone_out.status.success());
+        assert!(!no_checkout_ws.join("dist").exists());
+        assert!(!no_checkout_ws.join("code").exists());
+
+        let (base_url, captured_reg, captured_deploy) =
+            spawn_mock_post_ci_registry_and_cd_server("bundle-web-smoke-001").await;
+        let job = Job {
+            id: "job-web-smoke".to_string(),
+            event_type: "push".to_string(),
+            repo_name: "LMA1980/mu-console".to_string(),
+            clone_url: web_src.display().to_string(),
+            commit_sha: sha.clone(),
+            ref_name: "refs/heads/main".to_string(),
+            sender: "LMA1980".to_string(),
+            pr_number: None,
+            queued_at: Utc::now(),
+        };
+
+        let ok = trigger_post_ci_cd_pipeline_with_endpoints(
+            &job,
+            &no_checkout_ws,
+            Some(&base_url),
+            Some(&base_url),
+            Some("test-cd-token"),
+        )
+        .await;
+        assert!(
+            ok,
+            "expected static web superproject with dist/ and nested smoke_* tests to succeed"
+        );
+
+        let reg_calls = captured_reg.lock().unwrap().clone();
+        assert_eq!(reg_calls.len(), 1);
+        let parts = &reg_calls[0].1;
+        assert_eq!(parts["service_name"].1, b"mu-console");
+        assert_eq!(parts["binary"].0.as_deref(), Some("mu-console-dist.tar.gz"));
+        let bin_sha = post_ci_cd::compute_sha256_hex(&parts["binary"].1);
+        let it_sha = post_ci_cd::compute_sha256_hex(&parts["it_archive"].1);
+
+        let mut dist_entries = Vec::new();
+        let mut dist_archive =
+            tar::Archive::new(flate2::read::GzDecoder::new(parts["binary"].1.as_slice()));
+        for entry in dist_archive.entries().unwrap() {
+            dist_entries.push(entry.unwrap().path().unwrap().display().to_string());
+        }
+        assert!(dist_entries.contains(&"dist/index.html".to_string()));
+        assert!(dist_entries.contains(&"dist/app.wasm".to_string()));
+
+        let mut it_entries: BTreeMap<String, (u32, Vec<u8>)> = BTreeMap::new();
+        let mut it_archive = tar::Archive::new(flate2::read::GzDecoder::new(
+            parts["it_archive"].1.as_slice(),
+        ));
+        for entry in it_archive.entries().unwrap() {
+            let mut e = entry.unwrap();
+            let path = e.path().unwrap().display().to_string();
+            let mode = e.header().mode().unwrap() & 0o777;
+            let mut buf = Vec::new();
+            e.read_to_end(&mut buf).unwrap();
+            it_entries.insert(path, (mode, buf));
+        }
+
+        assert_eq!(it_entries.len(), 2);
+        let manifest: post_ci_cd::ItManifestJson =
+            serde_json::from_slice(&it_entries["manifest.json"].1).unwrap();
+        assert_eq!(manifest.service, "mu-console");
+        assert_eq!(manifest.git_commit, sha);
+        assert_eq!(manifest.artifact_sha256, bin_sha);
+        assert_eq!(manifest.tests.len(), 1);
+        assert_eq!(manifest.tests[0].name, "smoke_mu_console");
+        assert_eq!(manifest.tests[0].command, "bin/smoke_mu_console");
+        assert_eq!(it_entries["bin/smoke_mu_console"].0, 0o755);
+        assert!(!it_entries["bin/smoke_mu_console"].1.is_empty());
+
+        let deploy_calls = captured_deploy.lock().unwrap().clone();
+        assert_eq!(deploy_calls.len(), 1);
+        let body = &deploy_calls[0].2;
+        assert_eq!(body["repo"], "LMA1980/mu-console");
+        assert_eq!(body["service"], "mu-console");
+        assert_eq!(body["git_commit"], sha);
+        assert_eq!(body["binary_digest"], bin_sha);
+        assert_eq!(body["it_archive_digest"], it_sha);
+        assert_eq!(body["bundle_id"], "bundle-web-smoke-001");
+        assert_eq!(body["wait"], false);
+        assert!(body.get("manifest_yaml").is_none());
+        assert!(body.get("config").is_none());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_static_web_deployment_fails_closed_on_missing_or_uncompilable_smoke_tests() {
+        // 1. Static web deployment with explicit integration_tests: ["smoke_missing"] fails closed
+        {
+            let dir = tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("dist")).unwrap();
+            std::fs::write(dir.path().join("dist/index.html"), b"<html>web</html>").unwrap();
+            let summary = post_ci_cd::parse_cd_manifest_summary(
+                "version: \"1\"\nservice: \"mu-console\"\nintegration_tests:\n  - \"smoke_missing\"\ndeployment:\n  web_root: \"/var/www/mu-console\"\n  artifact: \"dist\"\n",
+                "LMA1980/mu-console",
+            );
+            assert!(post_ci_cd::is_static_web_deployment(&summary));
+            let err = post_ci_cd::package_it_archive(dir.path(), &summary, "sha1", &"a".repeat(64))
+                .unwrap_err();
+            assert!(
+                err.contains("smoke_missing"),
+                "expected fail-closed missing smoke test error for static web, got: {err}"
+            );
+        }
+
+        // 2. Static web deployment with workspace smoke_* target that fails to compile fails closed
+        {
+            let dir = tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("dist")).unwrap();
+            std::fs::create_dir_all(dir.path().join("code/smoke/tests")).unwrap();
+            std::fs::write(dir.path().join("dist/index.html"), b"<html>web</html>").unwrap();
+            std::fs::write(
+                dir.path().join("code/Cargo.toml"),
+                "[workspace]\nresolver = \"2\"\nmembers = [\"smoke\"]\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("code/smoke/Cargo.toml"),
+                "[package]\nname = \"mu-console-smoke\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("code/smoke/tests/smoke_broken.rs"),
+                "#[test]\nfn broken( {\n",
+            )
+            .unwrap();
+
+            let summary = post_ci_cd::parse_cd_manifest_summary(
+                "version: \"1\"\nservice: \"mu-console\"\nintegration_tests: \"all\"\ndeployment:\n  web_root: \"/var/www/mu-console\"\n  artifact: \"dist\"\n",
+                "LMA1980/mu-console",
+            );
+            assert!(post_ci_cd::is_static_web_deployment(&summary));
+            let err = post_ci_cd::package_it_archive(dir.path(), &summary, "sha1", &"b".repeat(64))
+                .unwrap_err();
+            assert!(
+                err.contains("smoke_broken"),
+                "expected fail-closed compilation error for smoke_broken, got: {err}"
+            );
+        }
     }
 }
