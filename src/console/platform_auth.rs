@@ -2,11 +2,13 @@
 //! for Epic `#172` (`#173`–`#180`) integrating `mu-auth`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::http::header::{self, CACHE_CONTROL, ETAG, IF_NONE_MATCH, SET_COOKIE};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{Extensions, HeaderMap, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -458,6 +460,16 @@ impl EvaluatedRequestAuth {
             || ((self.is_readonly_api_token
                 || (self.invite_bound && !self.passkey_enrollment_required))
                 && self.active_policies.contains(policy))
+    }
+
+    /// True if caller possesses `system:unredacted.read` or `subsystem_policy`
+    /// (`#280`, e.g., `ci:unredacted.read`).
+    #[must_use]
+    pub fn has_unredacted_read(&self, subsystem_policy: &str) -> bool {
+        self.is_admin_api_key
+            || ((self.is_readonly_api_token
+                || (self.invite_bound && !self.passkey_enrollment_required))
+                && mu_auth::has_unredacted_read(&self.active_policies, subsystem_policy))
     }
 
     /// True when caller holds full `folio:platform:admin` rights (`AdminApiKey` or bound+enrolled admin).
@@ -1207,7 +1219,12 @@ pub async fn redeem_invite(
     });
 
     match outcome {
-        Ok(dto) => json_status(StatusCode::OK, &dto),
+        Ok(dto) => {
+            state
+                .job_store
+                .emit_auth_invalidation(&github_login, "invite_redeemed", now_ms);
+            json_status(StatusCode::OK, &dto)
+        }
         Err(resp) => *resp,
     }
 }
@@ -1559,16 +1576,21 @@ pub async fn passkey_register_finish(
     });
 
     match res {
-        Ok((credential_id, passkey_count, session)) => json_status(
-            StatusCode::OK,
-            &json!({
-                "enrolled": true,
-                "credential_id": credential_id,
-                "passkey_count": passkey_count,
-                "passkey_enrollment_required": passkey_count == 0,
-                "session": session,
-            }),
-        ),
+        Ok((credential_id, passkey_count, session)) => {
+            state
+                .job_store
+                .emit_auth_invalidation(&login, "passkey_registered", now_ms);
+            json_status(
+                StatusCode::OK,
+                &json!({
+                    "enrolled": true,
+                    "credential_id": credential_id,
+                    "passkey_count": passkey_count,
+                    "passkey_enrollment_required": passkey_count == 0,
+                    "session": session,
+                }),
+            )
+        }
         Err(resp) => *resp,
     }
 }
@@ -1778,6 +1800,9 @@ pub async fn delete_passkey(
 
     match res {
         Ok(remaining) => {
+            state
+                .job_store
+                .emit_auth_invalidation(&login, "passkey_deleted", now_ms);
             let cookie = (remaining == 0).then(format_elevated_clear_cookie);
             json_status_with_cookie(
                 StatusCode::OK,
@@ -2041,6 +2066,9 @@ pub async fn enable_role(
 
     match res {
         Ok((session, cookie)) => {
+            state
+                .job_store
+                .emit_auth_invalidation(&login, "role_enabled", now_ms);
             json_status_with_cookie(StatusCode::OK, &session, cookie.as_deref())
         }
         Err(resp) => *resp,
@@ -2109,6 +2137,9 @@ pub async fn disable_role(
 
     match res {
         Ok((session, clear_cookie)) => {
+            state
+                .job_store
+                .emit_auth_invalidation(&login, "role_disabled", now_ms);
             let cookie = clear_cookie.then(format_elevated_clear_cookie);
             json_status_with_cookie(StatusCode::OK, &session, cookie.as_deref())
         }
@@ -2448,7 +2479,17 @@ async fn finish_step_up_or_renew(
     });
 
     match res {
-        Ok((body, cookie)) => json_status_with_cookie(StatusCode::OK, &body, cookie.as_deref()),
+        Ok((body, cookie)) => {
+            let reason = if body["renewed"].as_bool().unwrap_or(false) {
+                "role_renewed"
+            } else {
+                "role_elevated"
+            };
+            state
+                .job_store
+                .emit_auth_invalidation(&login, reason, now_ms);
+            json_status_with_cookie(StatusCode::OK, &body, cookie.as_deref())
+        }
         Err(resp) => *resp,
     }
 }
@@ -2491,6 +2532,9 @@ pub async fn elevate_lock_all(State(state): State<Arc<AppState>>, headers: Heade
 
     match res {
         Ok(session) => {
+            state
+                .job_store
+                .emit_auth_invalidation(&login, "elevation_locked", now_ms);
             let clear_cookie = format_elevated_clear_cookie();
             json_status_with_cookie(StatusCode::OK, &session, Some(&clear_cookie))
         }
@@ -2523,7 +2567,7 @@ pub async fn record_activity(
     let now_ms = current_epoch_ms();
     let cookie_ok = eval.cookie_valid_for_elevated;
     let res = mutate_auth(&state.job_store, |st| {
-        st.prune_user_leases(&login_key, now_ms);
+        let expired = st.prune_user_leases(&login_key, now_ms);
         if cookie_ok {
             if let Some(leases) = st.role_leases.get_mut(&login_key) {
                 let _ = leases.record_activity(now_ms);
@@ -2533,11 +2577,21 @@ pub async fn record_activity(
             user.last_seen_ms = Some(now_ms);
         }
         let (_, leases, eval_after) = st.evaluate_principal(Some(&login), cookie_ok, now_ms);
-        Ok(st.build_session_dto(Some(&login_key), &leases, &eval_after, now_ms))
+        Ok((
+            st.build_session_dto(Some(&login_key), &leases, &eval_after, now_ms),
+            !expired.is_empty(),
+        ))
     });
 
     match res {
-        Ok(session) => json_status(StatusCode::OK, &session),
+        Ok((session, any_expired)) => {
+            if any_expired {
+                state
+                    .job_store
+                    .emit_auth_invalidation(&login, "lease_expired", now_ms);
+            }
+            json_status(StatusCode::OK, &session)
+        }
         Err(resp) => *resp,
     }
 }
@@ -2720,7 +2774,12 @@ fn upsert_folio_inner(
     });
 
     match res {
-        Ok(saved) => json_status(StatusCode::OK, &saved),
+        Ok(saved) => {
+            state
+                .job_store
+                .emit_global_auth_invalidation("folio_updated", now_ms);
+            json_status(StatusCode::OK, &saved)
+        }
         Err(resp) => *resp,
     }
 }
@@ -2779,10 +2838,15 @@ pub async fn delete_folio(
     });
 
     match res {
-        Ok(()) => json_status(
-            StatusCode::OK,
-            &json!({ "deleted": true, "folio_id": folio_id_raw }),
-        ),
+        Ok(()) => {
+            state
+                .job_store
+                .emit_global_auth_invalidation("folio_deleted", now_ms);
+            json_status(
+                StatusCode::OK,
+                &json!({ "deleted": true, "folio_id": folio_id_raw }),
+            )
+        }
         Err(resp) => *resp,
     }
 }
@@ -2885,7 +2949,12 @@ fn upsert_role_inner(
     });
 
     match res {
-        Ok(saved) => json_status(StatusCode::OK, &saved),
+        Ok(saved) => {
+            state
+                .job_store
+                .emit_global_auth_invalidation("role_updated", now_ms);
+            json_status(StatusCode::OK, &saved)
+        }
         Err(resp) => *resp,
     }
 }
@@ -2937,10 +3006,15 @@ pub async fn delete_role(
     });
 
     match res {
-        Ok(()) => json_status(
-            StatusCode::OK,
-            &json!({ "deleted": true, "role_id": role_id_raw }),
-        ),
+        Ok(()) => {
+            state
+                .job_store
+                .emit_global_auth_invalidation("role_deleted", now_ms);
+            json_status(
+                StatusCode::OK,
+                &json!({ "deleted": true, "role_id": role_id_raw }),
+            )
+        }
         Err(resp) => *resp,
     }
 }
@@ -2996,6 +3070,7 @@ pub async fn put_role_folio_index(
     };
 
     let now_ms = current_epoch_ms();
+    let anon_toggled = payload.anonymous.is_some();
     let res = mutate_auth(&state.job_store, |st| {
         let mut candidate = st.clone();
 
@@ -3059,7 +3134,17 @@ pub async fn put_role_folio_index(
     });
 
     match res {
-        Ok(val) => json_status(StatusCode::OK, &val),
+        Ok(val) => {
+            let reason = if anon_toggled {
+                "anonymous_lockdown_toggled"
+            } else {
+                "role_folio_index_updated"
+            };
+            state
+                .job_store
+                .emit_global_auth_invalidation(reason, now_ms);
+            json_status(StatusCode::OK, &val)
+        }
         Err(resp) => *resp,
     }
 }
@@ -3156,7 +3241,12 @@ pub async fn set_user_roles(
     });
 
     match res {
-        Ok(dto) => json_status(StatusCode::OK, &dto),
+        Ok(dto) => {
+            state
+                .job_store
+                .emit_auth_invalidation(&dto.github_login, "user_roles_updated", now_ms);
+            json_status(StatusCode::OK, &dto)
+        }
         Err(resp) => *resp,
     }
 }
@@ -3208,13 +3298,18 @@ pub async fn revoke_user(
     });
 
     match res {
-        Ok(login) => json_status(
-            StatusCode::OK,
-            &json!({
-                "revoked": true,
-                "github_login": login,
-            }),
-        ),
+        Ok(login) => {
+            state
+                .job_store
+                .emit_auth_invalidation(&login, "revoked", now_ms);
+            json_status(
+                StatusCode::OK,
+                &json!({
+                    "revoked": true,
+                    "github_login": login,
+                }),
+            )
+        }
         Err(resp) => *resp,
     }
 }
@@ -3240,16 +3335,21 @@ pub async fn admin_reset_user_passkeys(
     });
 
     match res {
-        Ok(removed_count) => json_status(
-            StatusCode::OK,
-            &json!({
-                "reset": true,
-                "github_login": github_login.trim(),
-                "removed_count": removed_count,
-                "passkey_count": 0,
-                "passkey_enrollment_required": true,
-            }),
-        ),
+        Ok(removed_count) => {
+            state
+                .job_store
+                .emit_auth_invalidation(github_login.trim(), "passkeys_reset", now_ms);
+            json_status(
+                StatusCode::OK,
+                &json!({
+                    "reset": true,
+                    "github_login": github_login.trim(),
+                    "removed_count": removed_count,
+                    "passkey_count": 0,
+                    "passkey_enrollment_required": true,
+                }),
+            )
+        }
         Err(resp) => *resp,
     }
 }
@@ -3548,6 +3648,99 @@ pub async fn internal_auth_snapshot(
         .header(CACHE_CONTROL, "no-cache")
         .body(axum::body::Body::from(body))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn require_verified_mtls_client(config: &Config, extensions: &Extensions) -> AuthResult<()> {
+    let Some(client) = extensions.get::<crate::tls::VerifiedMtlsClient>() else {
+        return err_resp(authorization_denied_response());
+    };
+    if !crate::tls::is_mtls_san_allowed(&client.sans, &config.mtls_allowed_sans) {
+        return err_resp(authorization_denied_response());
+    }
+    Ok(())
+}
+
+/// `GET /internal/auth/v1/sessions/{login}`
+///
+/// Evaluates live `PlatformAuthState` (bound roles, elective roles, and active timed leases)
+/// for `{login}` over `step-ca` mTLS with peer SAN allowlisting (`#279`).
+pub async fn internal_auth_session_introspect(
+    State(state): State<Arc<AppState>>,
+    extensions: Extensions,
+    Path(login): Path<String>,
+) -> Response {
+    if let Err(denied) = require_verified_mtls_client(&state.config, &extensions) {
+        return *denied;
+    }
+
+    let now_ms = current_epoch_ms();
+    let _ = state.job_store.prune_expired_auth_leases(now_ms);
+    let resp = match read_auth(&state.job_store, |st| st.introspect_session(&login, now_ms)) {
+        Ok(r) => r,
+        Err(err) => return *err,
+    };
+
+    let body = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(CACHE_CONTROL, "no-store")
+        .body(axum::body::Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// `GET /internal/auth/v1/events`
+///
+/// Server-Sent Events stream emitting `session_invalidation` events (`mu_auth::SessionInvalidationEvent`)
+/// over `step-ca` mTLS with peer SAN allowlisting (`#279`).
+pub async fn internal_auth_events_sse(
+    State(state): State<Arc<AppState>>,
+    extensions: Extensions,
+) -> Response {
+    if let Err(denied) = require_verified_mtls_client(&state.config, &extensions) {
+        return *denied;
+    }
+
+    let mut rx = state.job_store.subscribe_auth_invalidations();
+    let job_store = state.job_store.clone();
+    let stream = async_stream::stream! {
+        let mut lease_tick = tokio::time::interval(std::time::Duration::from_millis(500));
+        lease_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        lease_tick.tick().await;
+
+        loop {
+            tokio::select! {
+                recv = rx.recv() => {
+                    match recv {
+                        Ok(ev) => {
+                            if let Ok(data) = serde_json::to_string(&ev) {
+                                yield Ok::<_, Infallible>(
+                                    Event::default().event("session_invalidation").data(data),
+                                );
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                _ = lease_tick.tick() => {
+                    let _ = job_store.prune_expired_auth_leases(current_epoch_ms());
+                }
+            }
+        }
+    };
+
+    let sse = Sse::new(stream).keep_alive(KeepAlive::default());
+    let mut resp = sse.into_response();
+    resp.headers_mut().insert(
+        header::HeaderName::from_static("x-accel-buffering"),
+        header::HeaderValue::from_static("no"),
+    );
+    resp.headers_mut().insert(
+        CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache, no-transform"),
+    );
+    resp
 }
 
 #[cfg(test)]

@@ -1243,7 +1243,7 @@ async fn super_operator_role_elevation_and_single_last_2m_passkey_renewal() {
         .iter()
         .any(|s| s["id"] == "super-operator" && s["activation"]["max_renewals"] == 1));
 
-    // 2. Passkey elevation unlocks all 47 canonical policies across all 8 subsystems.
+    // 2. Passkey elevation unlocks all 54 canonical policies across all 8 subsystems.
     let (st_el, el_j, cookie_opt) =
         elevate_role(&app, &admin_hdrs, &admin_auth, 0, "super-operator").await;
     assert_eq!(st_el, StatusCode::OK);
@@ -1251,7 +1251,7 @@ async fn super_operator_role_elevation_and_single_last_2m_passkey_renewal() {
     assert_eq!(el_j["session"]["role"], "super-operator");
     assert_eq!(
         el_j["session"]["active_policies"].as_array().unwrap().len(),
-        47
+        54
     );
     let lease_0 = &el_j["session"]["leases"][0];
     assert_eq!(lease_0["role_id"], "super-operator");

@@ -11,7 +11,7 @@ default = []
 bundled-duckdb = []
 
 [dependencies]
-mu-auth = { git = "https://github.com/LMA1980/mu-auth.git", rev = "0c8970657f3e0f2f2921ee65ed754183b9e06a47", features = ["github-oauth"] }
+mu-auth = { git = "https://github.com/LMA1980/mu-auth.git", rev = "d496e3a2679950ee3346c12080f3997d972a32fa", features = ["github-oauth"] }
 mu-ci-ipc = { git = "https://github.com/LMA1980/mu-ci-ipc.git", branch = "main" }
 mu-ci-tools = { git = "https://github.com/LMA1980/mu-ci-tools.git", branch = "main" }
 mu-observable-ipc = { git = "https://github.com/LMA1980/mu-observable-ipc.git", branch = "main" }
@@ -52,6 +52,8 @@ h3 = "0.0.8"
 h3-quinn = "0.0.10"
 bytes = "1"
 http = "1"
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 webauthn-rs-core = "0.6"
 base64 = "0.21"
 

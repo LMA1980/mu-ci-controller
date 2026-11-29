@@ -753,6 +753,81 @@ impl PlatformAuthState {
         (principal, leases, eval)
     }
 
+    /// Evaluates a server-side session introspection snapshot for `login` at `now_ms` without
+    /// requiring a browser `__Host-mu_elevated` cookie (`#279`).
+    ///
+    /// Fails closed (`revoked: true`, empty roles/policies) when `login` is unknown, unbound,
+    /// revoked, or has `passkey_count == 0`.
+    #[must_use]
+    pub fn introspect_session(
+        &self,
+        login: &str,
+        now_ms: u64,
+    ) -> mu_auth::SessionIntrospectionResponse {
+        let trimmed = login.trim();
+        if trimmed.is_empty() {
+            return mu_auth::SessionIntrospectionResponse {
+                principal: String::new(),
+                active_roles: BTreeSet::new(),
+                active_policies: BTreeSet::new(),
+                issued_at_ms: now_ms,
+                expires_at_ms: None,
+                revoked: true,
+            };
+        }
+
+        let key = trimmed.to_ascii_lowercase();
+        let Some(user) = self.users.get(&key) else {
+            return mu_auth::SessionIntrospectionResponse {
+                principal: trimmed.to_string(),
+                active_roles: BTreeSet::new(),
+                active_policies: BTreeSet::new(),
+                issued_at_ms: now_ms,
+                expires_at_ms: None,
+                revoked: true,
+            };
+        };
+
+        if user.revoked || self.passkey_count_for(&key) == 0 {
+            return mu_auth::SessionIntrospectionResponse {
+                principal: user.github_login.clone(),
+                active_roles: BTreeSet::new(),
+                active_policies: BTreeSet::new(),
+                issued_at_ms: now_ms,
+                expires_at_ms: None,
+                revoked: true,
+            };
+        }
+
+        let (_principal, _leases, eval) =
+            self.evaluate_principal(Some(&user.github_login), true, now_ms);
+        if eval.is_anonymous || eval.passkey_enrollment_required {
+            return mu_auth::SessionIntrospectionResponse {
+                principal: user.github_login.clone(),
+                active_roles: BTreeSet::new(),
+                active_policies: BTreeSet::new(),
+                issued_at_ms: now_ms,
+                expires_at_ms: None,
+                revoked: true,
+            };
+        }
+
+        let expires_at_ms = eval
+            .active_timed_leases
+            .iter()
+            .map(mu_auth::RoleLease::effective_expires_at_ms)
+            .min();
+
+        mu_auth::SessionIntrospectionResponse {
+            principal: user.github_login.clone(),
+            active_roles: eval.active_roles.iter().map(ToString::to_string).collect(),
+            active_policies: eval.policies.iter().map(ToString::to_string).collect(),
+            issued_at_ms: now_ms,
+            expires_at_ms,
+            revoked: false,
+        }
+    }
+
     /// Prunes expired leases cleanly for a user and records audit entries if any expired.
     pub fn prune_user_leases(&mut self, login_key: &str, now_ms: u64) -> Vec<RoleId> {
         let Some(leases) = self.role_leases.get_mut(login_key) else {
@@ -1930,7 +2005,7 @@ mod tests {
         )
         .unwrap();
         assert!(eval_after.has_role_str(SUPER_OPERATOR_ROLE_ID));
-        assert_eq!(eval_after.policies.len(), 47);
+        assert_eq!(eval_after.policies.len(), 54);
         let dto = st.build_session_dto(Some("lma1980"), &leases, &eval_after, 780_000);
         assert!(dto
             .bound_role_specs
@@ -2143,5 +2218,65 @@ mod tests {
             created_at_ms: 1_000,
             last_used_at_ms: None,
         }
+    }
+
+    #[test]
+    fn introspect_session_evaluates_live_leases_and_fails_closed() {
+        let mut st = PlatformAuthState::seeded_default();
+        // Unknown user -> revoked: true, empty roles/policies
+        let unknown = st.introspect_session("nobody", 10_000);
+        assert!(unknown.revoked);
+        assert!(!unknown.is_valid_at(10_000));
+        assert!(unknown.active_roles.is_empty());
+        assert!(unknown.active_policies.is_empty());
+
+        // Seed bootstrap admin: 0 passkeys -> fail closed revoked: true
+        st.seed_bootstrap_admins(&["Alice".to_string()], Utc::now());
+        let zero_pk = st.introspect_session("alice", 10_000);
+        assert!(zero_pk.revoked);
+        assert_eq!(zero_pk.principal, "Alice");
+        assert!(!zero_pk.is_valid_at(10_000));
+
+        // Enroll passkey -> baseline active, *:unredacted.read NOT active until super-operator elevated
+        st.passkeys
+            .insert("alice".to_string(), vec![dummy_stored_passkey("pk-1")]);
+        let baseline = st.introspect_session("alice", 10_000);
+        assert!(!baseline.revoked);
+        assert!(baseline.is_valid_at(10_000));
+        assert!(baseline.has_policy_at("ci:jobs.read", 10_000));
+        assert!(!baseline.has_unredacted_read(mu_auth::POLICY_CI_UNREDACTED_READ));
+        assert_eq!(baseline.expires_at_ms, None);
+
+        // Activate super-operator timed lease -> exposes ci:unredacted.read + expires_at_ms
+        let (_, maybe_lease) = activate_server_role_lease(
+            &mut st,
+            "alice",
+            &rid(SUPER_OPERATOR_ROLE_ID),
+            true,
+            20_000,
+        )
+        .expect("super-operator lease");
+        let lease = maybe_lease.expect("super-operator returns timed lease");
+        let elevated = st.introspect_session("alice", 25_000);
+        assert!(!elevated.revoked);
+        assert!(elevated.is_valid_at(25_000));
+        assert!(elevated.has_unredacted_read(mu_auth::POLICY_CI_UNREDACTED_READ));
+        assert_eq!(
+            elevated.expires_at_ms,
+            Some(lease.effective_expires_at_ms())
+        );
+
+        // Past lease expiration -> timed lease excluded (only baseline remains)
+        let after_exp = lease.effective_expires_at_ms().saturating_add(1);
+        let expired = st.introspect_session("alice", after_exp);
+        assert!(!expired.revoked);
+        assert!(!expired.has_unredacted_read(mu_auth::POLICY_CI_UNREDACTED_READ));
+        assert_eq!(expired.expires_at_ms, None);
+
+        // Revoked user -> revoked: true
+        st.users.get_mut("alice").unwrap().revoked = true;
+        let revoked = st.introspect_session("alice", 25_000);
+        assert!(revoked.revoked);
+        assert!(!revoked.is_valid_at(25_000));
     }
 }

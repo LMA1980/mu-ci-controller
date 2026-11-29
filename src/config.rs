@@ -93,6 +93,12 @@ pub struct Config {
     pub tls_cert_path: Option<PathBuf>,
     pub tls_key_path: Option<PathBuf>,
     pub tls_ca_path: Option<PathBuf>,
+    /// Optional bind address for the `step-ca` mTLS internal control-plane listener
+    /// (serving `/internal/auth/v1/*`).
+    pub mtls_bind_addr: Option<String>,
+    /// Allowlisted client certificate DNS SANs (exact names or leading-dot suffixes)
+    /// authorized to call `/internal/auth/v1/*` over mTLS.
+    pub mtls_allowed_sans: Vec<String>,
     /// WebAuthn Relying Party ID (domain, e.g., `localhost` or `console.example.org`).
     pub webauthn_rp_id: String,
     /// WebAuthn Relying Party human-readable display name.
@@ -149,6 +155,8 @@ impl fmt::Debug for Config {
             .field("tls_cert_path", &self.tls_cert_path)
             .field("tls_key_path", &self.tls_key_path)
             .field("tls_ca_path", &self.tls_ca_path)
+            .field("mtls_bind_addr", &self.mtls_bind_addr)
+            .field("mtls_allowed_sans", &self.mtls_allowed_sans)
             .field("webauthn_rp_id", &self.webauthn_rp_id)
             .field("webauthn_rp_name", &self.webauthn_rp_name)
             .field("webauthn_rp_origin", &self.webauthn_rp_origin)
@@ -240,6 +248,8 @@ impl Default for Config {
             tls_cert_path: None,
             tls_key_path: None,
             tls_ca_path: None,
+            mtls_bind_addr: None,
+            mtls_allowed_sans: Vec::new(),
             webauthn_rp_id: "localhost".to_string(),
             webauthn_rp_name: "MuConsole Platform".to_string(),
             webauthn_rp_origin: "http://localhost".to_string(),
@@ -497,6 +507,22 @@ impl Config {
             &get_env,
         )
         .map(PathBuf::from);
+        let mtls_bind_addr = first_non_empty_in(
+            &["MU_CI_CONTROLLER_MTLS_BIND", "ACTION_RUNNER_MTLS_BIND"],
+            &get_env,
+        );
+        let mtls_allowed_sans = first_non_empty_in(
+            &[
+                "MU_CI_CONTROLLER_MTLS_ALLOWED_SANS",
+                "ACTION_RUNNER_MTLS_ALLOWED_SANS",
+            ],
+            &get_env,
+        )
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
 
         Self {
             bind_addr,
@@ -526,6 +552,8 @@ impl Config {
             tls_cert_path,
             tls_key_path,
             tls_ca_path,
+            mtls_bind_addr,
+            mtls_allowed_sans,
             webauthn_rp_id: first_non_empty_in(
                 &[
                     "MU_CI_CONTROLLER_WEBAUTHN_RP_ID",
@@ -1535,6 +1563,43 @@ mod tests {
         assert!(
             !debug_repr.contains(admin_val),
             "Admin log API key leaked into Config Debug output"
+        );
+    }
+
+    #[test]
+    fn test_mtls_bind_and_allowed_sans_precedence_and_fallback() {
+        let mut env_mu = std::collections::HashMap::new();
+        env_mu.insert("MU_CI_CONTROLLER_MTLS_BIND", "127.0.0.1:9443".to_string());
+        env_mu.insert(
+            "MU_CI_CONTROLLER_MTLS_ALLOWED_SANS",
+            "node-a.example.invalid, .example.invalid".to_string(),
+        );
+        env_mu.insert("ACTION_RUNNER_MTLS_BIND", "127.0.0.1:9444".to_string());
+        env_mu.insert(
+            "ACTION_RUNNER_MTLS_ALLOWED_SANS",
+            "legacy.example.invalid".to_string(),
+        );
+        let cfg_mu = Config::load_with_env(|k| env_mu.get(k).cloned());
+        assert_eq!(cfg_mu.mtls_bind_addr.as_deref(), Some("127.0.0.1:9443"));
+        assert_eq!(
+            cfg_mu.mtls_allowed_sans,
+            vec![
+                "node-a.example.invalid".to_string(),
+                ".example.invalid".to_string()
+            ]
+        );
+
+        let mut env_legacy = std::collections::HashMap::new();
+        env_legacy.insert("ACTION_RUNNER_MTLS_BIND", "127.0.0.1:9445".to_string());
+        env_legacy.insert(
+            "ACTION_RUNNER_MTLS_ALLOWED_SANS",
+            "node-b.example.invalid".to_string(),
+        );
+        let cfg_legacy = Config::load_with_env(|k| env_legacy.get(k).cloned());
+        assert_eq!(cfg_legacy.mtls_bind_addr.as_deref(), Some("127.0.0.1:9445"));
+        assert_eq!(
+            cfg_legacy.mtls_allowed_sans,
+            vec!["node-b.example.invalid".to_string()]
         );
     }
 }
