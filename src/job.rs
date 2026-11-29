@@ -225,6 +225,7 @@ pub struct JobStore {
     node_id: String,
     in_flight_jobs: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     disk_io_unhealthy: Arc<std::sync::atomic::AtomicBool>,
+    auth_invalidation_tx: tokio::sync::broadcast::Sender<mu_auth::SessionInvalidationEvent>,
 }
 
 impl JobStore {
@@ -492,6 +493,8 @@ impl JobStore {
             }
         }
 
+        let (auth_invalidation_tx, _) = tokio::sync::broadcast::channel(256);
+
         Self {
             inner: Arc::new(RwLock::new(initial_jobs)),
             db,
@@ -503,6 +506,7 @@ impl JobStore {
             node_id,
             in_flight_jobs: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             disk_io_unhealthy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            auth_invalidation_tx,
         }
     }
 
@@ -639,6 +643,109 @@ impl JobStore {
             self.db.sync_platform_auth_json(&json);
         }
         Some(out)
+    }
+
+    /// Subscribes to live [`mu_auth::SessionInvalidationEvent`] broadcasts for `/internal/auth/v1/events`.
+    #[must_use]
+    pub fn subscribe_auth_invalidations(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<mu_auth::SessionInvalidationEvent> {
+        self.auth_invalidation_tx.subscribe()
+    }
+
+    /// Broadcasts a targeted [`mu_auth::SessionInvalidationEvent`] for `login`.
+    pub fn emit_auth_invalidation(
+        &self,
+        login: impl Into<String>,
+        reason: impl Into<String>,
+        effective_at_ms: u64,
+    ) {
+        let login = login.into();
+        if login.trim().is_empty() {
+            return;
+        }
+        let _ = self
+            .auth_invalidation_tx
+            .send(mu_auth::SessionInvalidationEvent {
+                login,
+                reason: reason.into(),
+                effective_at_ms,
+            });
+    }
+
+    /// Broadcasts a global invalidation (`login: "*"`) plus per-user events for all active bound users
+    /// after catalog-wide folio, role, or anonymous-lockdown mutations.
+    pub fn emit_global_auth_invalidation(&self, reason: impl Into<String>, effective_at_ms: u64) {
+        let reason_str = reason.into();
+        let _ = self
+            .auth_invalidation_tx
+            .send(mu_auth::SessionInvalidationEvent {
+                login: "*".to_string(),
+                reason: reason_str.clone(),
+                effective_at_ms,
+            });
+        let active_logins: Vec<String> = self
+            .read_platform_auth(|st| {
+                st.users
+                    .values()
+                    .filter(|u| !u.revoked)
+                    .map(|u| u.github_login.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for login in active_logins {
+            let _ = self
+                .auth_invalidation_tx
+                .send(mu_auth::SessionInvalidationEvent {
+                    login,
+                    reason: reason_str.clone(),
+                    effective_at_ms,
+                });
+        }
+    }
+
+    /// Prunes any expired `Timed` role leases across `PlatformAuthState` and emits
+    /// `lease_expired` invalidation events for each affected user.
+    pub fn prune_expired_auth_leases(&self, now_ms: u64) -> Vec<(String, mu_auth::RoleId)> {
+        let expired_keys: Vec<String> = self
+            .read_platform_auth(|st| {
+                st.role_leases
+                    .iter()
+                    .filter_map(|(key, leases)| {
+                        leases
+                            .timed_leases
+                            .values()
+                            .any(|lease| !lease.is_active(now_ms))
+                            .then_some(key.clone())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if expired_keys.is_empty() {
+            return Vec::new();
+        }
+        let mut pruned_events = Vec::new();
+        let mut affected_users: Vec<String> = Vec::new();
+        let _ = self.mutate_platform_auth(|st| {
+            for key in &expired_keys {
+                let expired = st.prune_user_leases(key, now_ms);
+                if !expired.is_empty() {
+                    let canonical = st
+                        .users
+                        .get(key)
+                        .map(|u| u.github_login.clone())
+                        .unwrap_or_else(|| key.clone());
+                    affected_users.push(canonical.clone());
+                    for role in expired {
+                        pruned_events.push((canonical.clone(), role));
+                    }
+                }
+            }
+        });
+        for login in affected_users {
+            self.emit_auth_invalidation(login, "lease_expired", now_ms);
+        }
+        pruned_events
     }
 
     pub fn create_auth_invite(&self, invite: &crate::db::AuthInviteRecord) {

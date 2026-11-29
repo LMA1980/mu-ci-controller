@@ -135,6 +135,113 @@ pub fn verify_client_cert_san(
     Ok(false)
 }
 
+/// Verified mTLS peer identity extracted from a client certificate validated by `WebPkiClientVerifier`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedMtlsClient {
+    /// Subject Alternative Name (DNS) entries presented on the verified leaf client certificate.
+    pub sans: Vec<String>,
+}
+
+/// Returns `true` when at least one DNS SAN in `sans` matches an entry in `allowed_sans`
+/// (case-insensitive exact match, or leading-dot suffix match such as `.example.invalid`).
+#[must_use]
+pub fn is_mtls_san_allowed(sans: &[String], allowed_sans: &[String]) -> bool {
+    if allowed_sans.is_empty() || sans.is_empty() {
+        return false;
+    }
+    for san in sans {
+        let san_lower = san.trim().to_ascii_lowercase();
+        if san_lower.is_empty() {
+            continue;
+        }
+        for allowed in allowed_sans {
+            let pattern = allowed.trim().to_ascii_lowercase();
+            if pattern.is_empty() {
+                continue;
+            }
+            if let Some(suffix) = pattern.strip_prefix('.') {
+                if !suffix.is_empty()
+                    && (san_lower == suffix || san_lower.ends_with(&format!(".{suffix}")))
+                {
+                    return true;
+                }
+            } else if san_lower == pattern {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Serves an Axum `Router` over a `tokio_rustls` mTLS TCP listener, attaching
+/// [`VerifiedMtlsClient`] to every incoming HTTP request's extensions.
+pub async fn run_mtls_http_server(
+    listener: tokio::net::TcpListener,
+    server_config: Arc<ServerConfig>,
+    router: axum::Router,
+) {
+    let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+    loop {
+        let Ok((tcp_stream, _peer_addr)) = listener.accept().await else {
+            break;
+        };
+        let acceptor = acceptor.clone();
+        let router = router.clone();
+        tokio::spawn(async move {
+            let tls_stream = match acceptor.accept(tcp_stream).await {
+                Ok(stream) => stream,
+                Err(e) => {
+                    tracing::debug!("mTLS handshake rejected: {e}");
+                    return;
+                }
+            };
+            let verified_client = tls_stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|certs| certs.first())
+                .and_then(|leaf| extract_client_cert_sans(leaf.as_ref()).ok())
+                .map(|sans| VerifiedMtlsClient { sans });
+
+            let svc = tower::service_fn(move |mut req: http::Request<hyper::body::Incoming>| {
+                let app = router.clone();
+                let client = verified_client.clone();
+                async move {
+                    if let Some(c) = client {
+                        req.extensions_mut().insert(c);
+                    }
+                    tower::ServiceExt::oneshot(app, req.map(axum::body::Body::new)).await
+                }
+            });
+
+            let io = hyper_util::rt::TokioIo::new(tls_stream);
+            let hyper_svc = hyper_util::service::TowerToHyperService::new(svc);
+            if let Err(e) =
+                hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
+                    .serve_connection_with_upgrades(io, hyper_svc)
+                    .await
+            {
+                tracing::debug!("mTLS HTTP connection closed: {e}");
+            }
+        });
+    }
+}
+
+/// Binds an ephemeral `127.0.0.1:0` mTLS HTTP listener for integration tests and returns its address.
+pub async fn spawn_mtls_http_test_server(
+    server_config: Arc<ServerConfig>,
+    router: axum::Router,
+) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), TlsError> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| TlsError::Io(e.to_string()))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| TlsError::Io(e.to_string()))?;
+    let handle = tokio::spawn(run_mtls_http_server(listener, server_config, router));
+    Ok((addr, handle))
+}
+
 /// Hot-reloading watcher for TLS certificate rotation using ArcSwap.
 pub struct CertReloadWatcher {
     config_swap: Arc<ArcSwap<ServerConfig>>,
@@ -355,5 +462,33 @@ mod tests {
 
         let active_cfg = watcher.get_config();
         assert_eq!(active_cfg.max_early_data_size, 0);
+    }
+
+    #[test]
+    fn test_is_mtls_san_allowed_exact_and_suffix_matching() {
+        assert!(!is_mtls_san_allowed(
+            &[],
+            &["node-a.example.invalid".into()]
+        ));
+        assert!(!is_mtls_san_allowed(
+            &["node-a.example.invalid".into()],
+            &[]
+        ));
+        assert!(is_mtls_san_allowed(
+            &["NODE-A.example.invalid".into()],
+            &["node-a.example.invalid".into()]
+        ));
+        assert!(is_mtls_san_allowed(
+            &["worker-1.example.invalid".into()],
+            &[".example.invalid".into()]
+        ));
+        assert!(!is_mtls_san_allowed(
+            &["evil-example.invalid".into()],
+            &[".example.invalid".into()]
+        ));
+        assert!(!is_mtls_san_allowed(
+            &["untrusted.other.invalid".into()],
+            &["node-a.example.invalid".into()]
+        ));
     }
 }

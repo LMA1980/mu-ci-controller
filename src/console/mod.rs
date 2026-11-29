@@ -2039,8 +2039,8 @@ fn mask_private_ipv4_octets(s: &mut String) {
     }
 }
 
-/// Sanitize a job log string (`log_init` or `log_chunk`) for unauthenticated public console
-/// viewers (`#131`):
+/// Sanitize a job log string (`log_init` or `log_chunk`) for viewers without
+/// `ci:unredacted.read` (`#131`, `#280`):
 /// - Applies optional hostname aliasing from `MU_REDACT_HOSTNAMES` (`from=to,from2=to2`);
 /// - Strips internal domain suffixes (`.internal.local`, `.local`, `.internal`, `.lan`);
 /// - Masks octet 3 of RFC 1918 and RFC 5737 IPv4 addresses (`192.0.###.42`);
@@ -2048,33 +2048,47 @@ fn mask_private_ipv4_octets(s: &mut String) {
 /// - Truncates deep absolute filesystem paths (`/a/b/c/seg1/seg2` -> `.../seg1/seg2`).
 #[must_use]
 pub fn sanitize_log_text(raw: &str) -> String {
+    sanitize_log_text_with_options(raw, true)
+}
+
+/// Scrubs credential tokens (`Bearer <token>`, `ghp_...`, `github_pat_...`, `glpat-...`)
+/// unconditionally while preserving non-secret filesystem paths, hostnames, and IPv4 addresses
+/// for viewers holding `ci:unredacted.read` / `system:unredacted.read` (`#280`).
+#[must_use]
+pub fn scrub_log_secrets(raw: &str) -> String {
+    sanitize_log_text_with_options(raw, false)
+}
+
+fn sanitize_log_text_with_options(raw: &str, redact_topology: bool) -> String {
     let mut s = String::from(raw);
 
-    if let Ok(mappings) = std::env::var("MU_REDACT_HOSTNAMES") {
-        for mapping in mappings.split(',') {
-            if let Some((from, to)) = mapping.split_once('=') {
-                let f = from.trim();
-                let t = to.trim();
-                if !f.is_empty() {
-                    s = s.replace(f, t);
-                }
-            } else if let Some((from, to)) = mapping.split_once(':') {
-                let f = from.trim();
-                let t = to.trim();
-                if !f.is_empty() {
-                    s = s.replace(f, t);
+    if redact_topology {
+        if let Ok(mappings) = std::env::var("MU_REDACT_HOSTNAMES") {
+            for mapping in mappings.split(',') {
+                if let Some((from, to)) = mapping.split_once('=') {
+                    let f = from.trim();
+                    let t = to.trim();
+                    if !f.is_empty() {
+                        s = s.replace(f, t);
+                    }
+                } else if let Some((from, to)) = mapping.split_once(':') {
+                    let f = from.trim();
+                    let t = to.trim();
+                    if !f.is_empty() {
+                        s = s.replace(f, t);
+                    }
                 }
             }
         }
+
+        s = s
+            .replace(".internal.local", "")
+            .replace(".local", "")
+            .replace(".internal", "")
+            .replace(".lan", "");
+
+        mask_private_ipv4_octets(&mut s);
     }
-
-    s = s
-        .replace(".internal.local", "")
-        .replace(".local", "")
-        .replace(".internal", "")
-        .replace(".lan", "");
-
-    mask_private_ipv4_octets(&mut s);
 
     let mut out = String::with_capacity(s.len());
     for line in s.split_inclusive('\n') {
@@ -2118,7 +2132,8 @@ pub fn sanitize_log_text(raw: &str) -> String {
                 }
                 _ => (core_tok, ""),
             };
-            if core_path.starts_with('/') && core_path.matches('/').count() >= 3 {
+            if redact_topology && core_path.starts_with('/') && core_path.matches('/').count() >= 3
+            {
                 let parts: Vec<&str> = core_path.split('/').filter(|p| !p.is_empty()).collect();
                 if parts.len() >= 3 {
                     out.push_str(&format!(
@@ -2224,5 +2239,34 @@ mod tests {
         let authed = GitHubClient::new("https://api.github.com", Some("ghp_tok".to_string()))
             .expect("client");
         assert!(authed.has_token());
+    }
+
+    #[test]
+    fn scrub_log_secrets_preserves_paths_and_hosts_while_redacting_tokens() {
+        let raw = "build in /var/lib/mu-ci-controller/workspace/repo on worker-1.example.invalid (192.0.2.42) Bearer jwt-token-123 token ghp_secret12345";
+        let scrubbed = scrub_log_secrets(raw);
+        assert!(
+            scrubbed.contains("/var/lib/mu-ci-controller/workspace/repo"),
+            "unredacted scrub_log_secrets must keep workspace paths"
+        );
+        assert!(
+            scrubbed.contains("worker-1.example.invalid (192.0.2.42)"),
+            "unredacted scrub_log_secrets must keep hostnames and IPv4 addresses"
+        );
+        assert!(
+            !scrubbed.contains("jwt-token-123")
+                && !scrubbed.contains("ghp_secret12345")
+                && scrubbed.contains("Bearer [REDACTED]"),
+            "scrub_log_secrets must unconditionally scrub bearer and token secrets"
+        );
+
+        let redacted = sanitize_log_text(raw);
+        assert!(
+            redacted.contains(".../workspace/repo")
+                && redacted.contains("192.0.###.42")
+                && !redacted.contains("jwt-token-123")
+                && !redacted.contains("ghp_secret12345"),
+            "sanitize_log_text must redact deep paths, IPv4 octets, and secrets"
+        );
     }
 }

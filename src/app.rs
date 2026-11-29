@@ -225,6 +225,14 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/api/internal/auth/snapshot",
             get(crate::console::platform_auth::internal_auth_snapshot),
         )
+        .route(
+            "/internal/auth/v1/sessions/{login}",
+            get(crate::console::platform_auth::internal_auth_session_introspect),
+        )
+        .route(
+            "/internal/auth/v1/events",
+            get(crate::console::platform_auth::internal_auth_events_sse),
+        )
         .route("/api/repos", get(crate::console::api::list_repos))
         .route(
             "/api/repos/prune",
@@ -476,14 +484,14 @@ fn check_public_read_gate(state: &AppState, headers: &HeaderMap, policy: &str) -
     .gate_public_read(policy)
 }
 
-fn is_authenticated_request(state: &AppState, headers: &HeaderMap) -> bool {
+fn has_ci_unredacted_read(state: &AppState, headers: &HeaderMap, query_key: Option<&str>) -> bool {
     crate::console::platform_auth::EvaluatedRequestAuth::evaluate(
         &state.config,
         &state.job_store,
         headers,
-        None,
+        query_key,
     )
-    .is_authenticated()
+    .has_unredacted_read(mu_auth::POLICY_CI_UNREDACTED_READ)
 }
 
 fn parse_node_alias_map() -> Vec<(String, String)> {
@@ -512,7 +520,7 @@ fn sanitize_public_node_id(raw: &str) -> String {
             return v;
         }
     }
-    if lower.starts_with("node-") || lower.starts_with("worker-") {
+    if (lower.starts_with("node-") || lower.starts_with("worker-")) && !lower.contains('.') {
         return raw.to_string();
     }
     for suffix in &[
@@ -580,7 +588,7 @@ fn sanitize_queue_snapshot(snap: &mut crate::job::QueueSnapshot) {
 
 async fn build_filtered_queue_snapshot(
     state: &AppState,
-    is_auth: bool,
+    unredacted: bool,
 ) -> crate::job::QueueSnapshot {
     let mut snap = state.job_store.queue_snapshot().await;
     let retired = state.console.retired_repos().await;
@@ -588,15 +596,15 @@ async fn build_filtered_queue_snapshot(
         snap.recent_jobs
             .retain(|rec| !retired.contains_key(&rec.job.repo_name.to_ascii_lowercase()));
     }
-    if !is_auth {
+    if !unredacted {
         sanitize_queue_snapshot(&mut snap);
     }
     snap
 }
 
 pub async fn health_check(headers: HeaderMap, State(state): State<Arc<AppState>>) -> Response {
-    let is_auth = is_authenticated_request(&state, &headers);
-    let controller_id = if is_auth {
+    let unredacted = has_ci_unredacted_read(&state, &headers, None);
+    let controller_id = if unredacted {
         state.config.node_id.clone()
     } else {
         sanitize_public_node_id(&state.config.node_id)
@@ -658,8 +666,8 @@ pub async fn get_queue(headers: HeaderMap, State(state): State<Arc<AppState>>) -
     if let Some(denied) = check_public_read_gate(&state, &headers, "ci:queue.read") {
         return denied;
     }
-    let is_auth = is_authenticated_request(&state, &headers);
-    let snap = build_filtered_queue_snapshot(&state, is_auth).await;
+    let unredacted = has_ci_unredacted_read(&state, &headers, None);
+    let snap = build_filtered_queue_snapshot(&state, unredacted).await;
     json_response(StatusCode::OK, serde_json::to_value(snap).unwrap())
 }
 
@@ -667,9 +675,9 @@ pub async fn get_cluster_nodes(headers: HeaderMap, State(state): State<Arc<AppSt
     if let Some(denied) = check_public_read_gate(&state, &headers, "ci:nodes.read") {
         return denied;
     }
-    let is_auth = is_authenticated_request(&state, &headers);
+    let unredacted = has_ci_unredacted_read(&state, &headers, None);
     let mut nodes = state.cluster.list_nodes_view().await;
-    if !is_auth {
+    if !unredacted {
         for node in &mut nodes {
             sanitize_cluster_node(node);
         }
@@ -684,18 +692,18 @@ pub async fn get_cluster_status(
     if let Some(denied) = check_public_read_gate(&state, &headers, "ci:nodes.read") {
         return denied;
     }
-    let is_auth = is_authenticated_request(&state, &headers);
+    let unredacted = has_ci_unredacted_read(&state, &headers, None);
     let mut nodes = state.cluster.list_nodes_view().await;
     let online_nodes = nodes.iter().filter(|n| n.is_online).count();
     let snap = state.job_store.queue_snapshot().await;
     let mut lease = state.job_store.storage().get_leader_lease();
-    let controller_id = if is_auth {
+    let controller_id = if unredacted {
         state.config.node_id.clone()
     } else {
         sanitize_public_node_id(&state.config.node_id)
     };
     let mut toolchain_snap = state.cluster.toolchain_snapshot().await;
-    if !is_auth {
+    if !unredacted {
         for node in &mut nodes {
             sanitize_cluster_node(node);
         }
@@ -732,14 +740,14 @@ pub async fn get_ha_status(headers: HeaderMap, State(state): State<Arc<AppState>
     if let Some(denied) = check_public_read_gate(&state, &headers, "ci:ha.read") {
         return denied;
     }
-    let is_auth = is_authenticated_request(&state, &headers);
+    let unredacted = has_ci_unredacted_read(&state, &headers, None);
     let mut lease = state.job_store.storage().get_leader_lease();
-    let controller_id = if is_auth {
+    let controller_id = if unredacted {
         state.config.node_id.clone()
     } else {
         sanitize_public_node_id(&state.config.node_id)
     };
-    if !is_auth {
+    if !unredacted {
         if let Some(ref mut l) = lease {
             l.holder_id = sanitize_public_node_id(&l.holder_id);
         }
@@ -812,7 +820,7 @@ pub async fn list_jobs(
     if let Some(denied) = check_public_read_gate(&state, &headers, "ci:jobs.read") {
         return denied;
     }
-    let is_auth = is_authenticated_request(&state, &headers);
+    let unredacted = has_ci_unredacted_read(&state, &headers, None);
     let snap = state.job_store.queue_snapshot().await;
     let all_jobs = state.job_store.list_jobs().await;
 
@@ -857,7 +865,7 @@ pub async fn list_jobs(
         jobs.truncate(limit);
     }
 
-    if !is_auth {
+    if !unredacted {
         for job in &mut jobs {
             sanitize_job_record(job);
         }
@@ -887,10 +895,10 @@ pub async fn get_job(
     if let Some(denied) = check_public_read_gate(&state, &headers, "ci:jobs.read") {
         return denied;
     }
-    let is_auth = is_authenticated_request(&state, &headers);
+    let unredacted = has_ci_unredacted_read(&state, &headers, None);
     match state.job_store.get_job(&job_id).await {
         Some(mut record) => {
-            if !is_auth {
+            if !unredacted {
                 sanitize_job_record(&mut record);
             }
             let mut val = serde_json::to_value(&record).unwrap();
@@ -917,11 +925,18 @@ pub async fn get_job_log(
     headers: HeaderMap,
     Path(job_id): Path<String>,
 ) -> Response {
-    if let Some(denied) = check_policy_gate(&state, &headers, None, "ci:jobs.logs.read") {
+    let eval = crate::console::platform_auth::EvaluatedRequestAuth::evaluate(
+        &state.config,
+        &state.job_store,
+        &headers,
+        None,
+    );
+    if let Some(denied) = eval.gate_policy("ci:jobs.logs.read") {
         return denied;
     }
+    let unredacted = eval.has_unredacted_read(mu_auth::POLICY_CI_UNREDACTED_READ);
 
-    let Some(record) = state.job_store.get_job(&job_id).await else {
+    let Some(mut record) = state.job_store.get_job(&job_id).await else {
         return (
             StatusCode::NOT_FOUND,
             [
@@ -932,6 +947,9 @@ pub async fn get_job_log(
         )
             .into_response();
     };
+    if !unredacted {
+        sanitize_job_record(&mut record);
+    }
 
     let full_path = state.config.workspace_dir.join(&record.log_file);
     if !full_path.starts_with(&state.config.workspace_dir) {
@@ -953,7 +971,7 @@ pub async fn get_job_log(
                 (header::CACHE_CONTROL, "no-cache, no-store, must-revalidate"),
                 (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
             ],
-            content,
+            format_log_for_viewer(&content, unredacted),
         )
             .into_response(),
         _ => {
@@ -965,7 +983,7 @@ pub async fn get_job_log(
                         (header::CACHE_CONTROL, "no-cache, no-store, must-revalidate"),
                         (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
                     ],
-                    shared_log,
+                    format_log_for_viewer(&shared_log, unredacted),
                 )
                     .into_response();
             }
@@ -1635,7 +1653,7 @@ pub struct EventsQuery {
     pub api_key: Option<String>,
 }
 
-fn resolve_job_stream_operator(
+fn resolve_job_stream_unredacted(
     state: &AppState,
     headers: &HeaderMap,
     query_key: Option<&str>,
@@ -1649,8 +1667,7 @@ fn resolve_job_stream_operator(
     if let Some(denied) = eval.gate_public_read("ci:queue.read") {
         return Err(Box::new(denied));
     }
-    Ok(eval.has_policy("ci:jobs.logs.read")
-        || (!eval.auth_configured && !eval.anonymous_lockdown && !eval.bad_edge_auth))
+    Ok(eval.has_unredacted_read(mu_auth::POLICY_CI_UNREDACTED_READ))
 }
 
 pub async fn handle_events(
@@ -1661,11 +1678,11 @@ pub async fn handle_events(
     let query_key = query.api_key.as_deref().or(query.token.as_deref());
 
     if let Some(ref job_id) = query.job_id {
-        let is_operator = match resolve_job_stream_operator(&state, &headers, query_key) {
+        let unredacted = match resolve_job_stream_unredacted(&state, &headers, query_key) {
             Ok(v) => v,
             Err(denied) => return *denied,
         };
-        return stream_job_events(state, job_id.clone(), is_operator).await;
+        return stream_job_events(state, job_id.clone(), unredacted).await;
     }
 
     let eval = crate::console::platform_auth::EvaluatedRequestAuth::evaluate(
@@ -1686,7 +1703,8 @@ pub async fn handle_events(
 
     let authenticated = eval.has_policy("ci:jobs.read");
     let can_read_private_repos = eval.has_policy("ci:repos.private.read");
-    stream_dashboard_events(state, authenticated, can_read_private_repos)
+    let unredacted = eval.has_unredacted_read(mu_auth::POLICY_CI_UNREDACTED_READ);
+    stream_dashboard_events(state, authenticated, can_read_private_repos, unredacted)
 }
 
 pub async fn handle_job_events(
@@ -1696,12 +1714,12 @@ pub async fn handle_job_events(
     Query(query): Query<EventsQuery>,
 ) -> Response {
     let query_key = query.api_key.as_deref().or(query.token.as_deref());
-    let is_operator = match resolve_job_stream_operator(&state, &headers, query_key) {
+    let unredacted = match resolve_job_stream_unredacted(&state, &headers, query_key) {
         Ok(v) => v,
         Err(denied) => return *denied,
     };
 
-    stream_job_events(state, job_id, is_operator).await
+    stream_job_events(state, job_id, unredacted).await
 }
 
 async fn sanitize_public_repos_changed(
@@ -1778,17 +1796,18 @@ fn stream_dashboard_events(
     state: Arc<AppState>,
     authenticated: bool,
     can_read_private_repos: bool,
+    unredacted: bool,
 ) -> Response {
     let mut console_rx = state.console.subscribe();
     let stream = async_stream::stream! {
         // 1. Initial snapshot push
-        let snap = build_filtered_queue_snapshot(&state, authenticated).await;
+        let snap = build_filtered_queue_snapshot(&state, unredacted).await;
         if let Ok(data) = serde_json::to_string(&snap) {
             yield Ok::<_, Infallible>(Event::default().event("queue").data(data));
         }
 
         let mut jobs = state.job_store.list_jobs().await;
-        if !authenticated {
+        if !unredacted {
             for job in &mut jobs {
                 sanitize_job_record(job);
             }
@@ -1798,7 +1817,7 @@ fn stream_dashboard_events(
         }
 
         let mut cluster = state.cluster.list_nodes_view().await;
-        if !authenticated {
+        if !unredacted {
             for node in &mut cluster {
                 sanitize_cluster_node(node);
             }
@@ -1812,13 +1831,13 @@ fn stream_dashboard_events(
         loop {
             tokio::select! {
                 _ = state.job_store.wait_for_event() => {
-                    let snap = build_filtered_queue_snapshot(&state, authenticated).await;
+                    let snap = build_filtered_queue_snapshot(&state, unredacted).await;
                     if let Ok(data) = serde_json::to_string(&snap) {
                         yield Ok::<_, Infallible>(Event::default().event("queue").data(data));
                     }
 
                     let mut jobs = state.job_store.list_jobs().await;
-                    if !authenticated {
+                    if !unredacted {
                         for job in &mut jobs {
                             sanitize_job_record(job);
                         }
@@ -1828,7 +1847,7 @@ fn stream_dashboard_events(
                     }
 
                     let mut cluster = state.cluster.list_nodes_view().await;
-                    if !authenticated {
+                    if !unredacted {
                         for node in &mut cluster {
                             sanitize_cluster_node(node);
                         }
@@ -1861,7 +1880,7 @@ fn stream_dashboard_events(
                                     };
                                     data = sanitized;
                                 }
-                                if !authenticated {
+                                if !unredacted {
                                     if let Some(node_id) = data.get("node_id").and_then(|v| v.as_str()) {
                                         data["node_id"] = serde_json::json!(sanitize_public_node_id(node_id));
                                     }
@@ -1917,15 +1936,15 @@ async fn read_best_job_log(state: &AppState, full_path: &std::path::Path, job_id
     }
 }
 
-fn format_log_for_viewer(raw: &str, is_operator: bool) -> String {
-    if is_operator {
-        raw.to_string()
+fn format_log_for_viewer(raw: &str, unredacted: bool) -> String {
+    if unredacted {
+        crate::console::scrub_log_secrets(raw)
     } else {
         crate::console::sanitize_log_text(raw)
     }
 }
 
-async fn stream_job_events(state: Arc<AppState>, job_id: String, is_operator: bool) -> Response {
+async fn stream_job_events(state: Arc<AppState>, job_id: String, unredacted: bool) -> Response {
     let Some(initial_job) = state.job_store.get_job(&job_id).await else {
         return (
             StatusCode::NOT_FOUND,
@@ -1944,16 +1963,16 @@ async fn stream_job_events(state: Arc<AppState>, job_id: String, is_operator: bo
 
     let full_path = state.config.workspace_dir.join(&initial_job.log_file);
     let initial_raw_log = read_best_job_log(&state, &full_path, &job_id).await;
-    let initial_log = format_log_for_viewer(&initial_raw_log, is_operator);
+    let initial_log = format_log_for_viewer(&initial_raw_log, unredacted);
 
     let mut log_rx = state.log_broadcaster.subscribe();
     let jid = job_id.clone();
     let mut init_job_for_sse = initial_job.clone();
-    if !is_operator {
+    if !unredacted {
         sanitize_job_record(&mut init_job_for_sse);
     }
     let initial_job_raw_json = serde_json::to_string(&init_job_for_sse).unwrap_or_default();
-    let initial_job_json = format_log_for_viewer(&initial_job_raw_json, is_operator);
+    let initial_job_json = format_log_for_viewer(&initial_job_raw_json, unredacted);
     let mut is_terminal = matches!(
         initial_job.status,
         JobStatus::Completed { .. } | JobStatus::Failed { .. } | JobStatus::Skipped { .. }
@@ -1982,7 +2001,7 @@ async fn stream_job_events(state: Arc<AppState>, job_id: String, is_operator: bo
                         Ok(msg) => {
                             if msg.job_id == jid {
                                 emitted_raw_len = emitted_raw_len.saturating_add(msg.chunk.len());
-                                let chunk_out = format_log_for_viewer(&msg.chunk, is_operator);
+                                let chunk_out = format_log_for_viewer(&msg.chunk, unredacted);
                                 if let Ok(json_chunk) = serde_json::to_string(&chunk_out) {
                                     yield Ok::<_, Infallible>(Event::default().event("log_chunk").data(json_chunk));
                                 }
@@ -1992,7 +2011,7 @@ async fn stream_job_events(state: Arc<AppState>, job_id: String, is_operator: bo
                             // Subscriber lagged: read fresh log from disk / shared storage and re-initialize
                             let full_raw = read_best_job_log(&state, &full_path, &jid).await;
                             emitted_raw_len = full_raw.len();
-                            let full_out = format_log_for_viewer(&full_raw, is_operator);
+                            let full_out = format_log_for_viewer(&full_raw, unredacted);
                             if let Ok(json_log) = serde_json::to_string(&full_out) {
                                 yield Ok::<_, Infallible>(Event::default().event("log_init").data(json_log));
                             }
@@ -2009,7 +2028,7 @@ async fn stream_job_events(state: Arc<AppState>, job_id: String, is_operator: bo
                     if latest_raw.len() > emitted_raw_len {
                         let delta_raw = &latest_raw[emitted_raw_len..];
                         emitted_raw_len = latest_raw.len();
-                        let chunk_out = format_log_for_viewer(delta_raw, is_operator);
+                        let chunk_out = format_log_for_viewer(delta_raw, unredacted);
                         if let Ok(json_chunk) = serde_json::to_string(&chunk_out) {
                             yield Ok::<_, Infallible>(Event::default().event("log_chunk").data(json_chunk));
                         }
@@ -2021,13 +2040,13 @@ async fn stream_job_events(state: Arc<AppState>, job_id: String, is_operator: bo
                                 | JobStatus::Failed { .. }
                                 | JobStatus::Skipped { .. }
                         );
-                        if !is_operator {
+                        if !unredacted {
                             sanitize_job_record(&mut curr_job);
                         }
                         if let Ok(curr_str) = serde_json::to_string(&curr_job) {
                             if curr_str != last_job_version {
                                 last_job_version = curr_str.clone();
-                                let out_str = format_log_for_viewer(&curr_str, is_operator);
+                                let out_str = format_log_for_viewer(&curr_str, unredacted);
                                 yield Ok::<_, Infallible>(Event::default().event("job").data(out_str));
                             }
                         }
@@ -2043,13 +2062,13 @@ async fn stream_job_events(state: Arc<AppState>, job_id: String, is_operator: bo
                                 | JobStatus::Failed { .. }
                                 | JobStatus::Skipped { .. }
                         );
-                        if !is_operator {
+                        if !unredacted {
                             sanitize_job_record(&mut curr_job);
                         }
                         if let Ok(curr_str) = serde_json::to_string(&curr_job) {
                             if curr_str != last_job_version {
                                 last_job_version = curr_str.clone();
-                                let out_str = format_log_for_viewer(&curr_str, is_operator);
+                                let out_str = format_log_for_viewer(&curr_str, unredacted);
                                 yield Ok::<_, Infallible>(Event::default().event("job").data(out_str));
                             }
                         }

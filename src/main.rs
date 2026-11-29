@@ -139,6 +139,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    if let (Some(mtls_bind), Some(cert_path), Some(key_path), Some(ca_path)) = (
+        &state.config.mtls_bind_addr,
+        &state.config.tls_cert_path,
+        &state.config.tls_key_path,
+        &state.config.tls_ca_path,
+    ) {
+        match mu_ci_controller::tls::build_server_config_from_files(cert_path, key_path, ca_path) {
+            Ok(mut server_tls_cfg) => {
+                server_tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+                match mtls_bind.parse::<SocketAddr>() {
+                    Ok(mtls_addr) => match tokio::net::TcpListener::bind(mtls_addr).await {
+                        Ok(mtls_listener) => {
+                            info!(
+                                "Bound step-ca mTLS internal control-plane listener on {}",
+                                mtls_addr
+                            );
+                            tokio::spawn(mu_ci_controller::tls::run_mtls_http_server(
+                                mtls_listener,
+                                Arc::new(server_tls_cfg),
+                                app.clone(),
+                            ));
+                        }
+                        Err(e) => {
+                            warn!("Failed to bind mTLS listener on '{mtls_addr}': {e}");
+                        }
+                    },
+                    Err(e) => {
+                        warn!("Invalid mTLS bind address '{mtls_bind}': {e}");
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("Failed to load step-ca mTLS certificates for internal listener: {e}");
+            }
+        }
+    }
+
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     let _ = state
         .job_store
