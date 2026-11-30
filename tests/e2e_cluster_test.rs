@@ -15,6 +15,33 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::time::sleep;
 
+/// Create an executable temporary directory for E2E worker workspaces (avoiding `noexec` `/tmp` mounts on Linux).
+fn create_executable_test_tempdir() -> tempfile::TempDir {
+    let candidate = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe().ok().and_then(|exe| {
+                exe.ancestors()
+                    .find(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n == "target" || n == "target_shared")
+                    })
+                    .map(PathBuf::from)
+            })
+        });
+    if let Some(target_root) = candidate {
+        let exec_tmp = target_root.join("e2e_cluster_tmp");
+        if std::fs::create_dir_all(&exec_tmp).is_ok() {
+            if let Ok(td) = tempfile::tempdir_in(&exec_tmp) {
+                return td;
+            }
+        }
+    }
+    tempfile::tempdir().expect("tempdir")
+}
+
 /// Build an isolated test [`WorkerAgent`] backed by a temporary operator ceiling inside `cfg.workspace_dir`.
 fn build_test_worker(cfg: WorkerConfig) -> WorkerAgent {
     let mut write_prefixes = vec!["/tmp".to_string(), cfg.workspace_dir.display().to_string()];
@@ -30,6 +57,13 @@ fn build_test_worker(cfg: WorkerConfig) -> WorkerAgent {
     ];
     if let Ok(cargo_home) = std::env::var("CARGO_HOME") {
         let t = cargo_home.trim();
+        if t.starts_with('/') {
+            write_prefixes.push(t.to_string());
+            exec_prefixes.push(t.to_string());
+        }
+    }
+    if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
+        let t = target_dir.trim();
         if t.starts_with('/') {
             write_prefixes.push(t.to_string());
             exec_prefixes.push(t.to_string());
@@ -78,7 +112,7 @@ async fn test_end_to_end_distributed_dag_execution() {
         .with_env_filter("mu_ci_worker=debug,mu_ci_controller=debug,mu_ci_ipc=debug")
         .try_init();
 
-    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let temp_dir = create_executable_test_tempdir();
     let ws_path = temp_dir.path().join("controller_ws");
     tokio::fs::create_dir_all(&ws_path)
         .await
@@ -371,7 +405,7 @@ on_action:
 
 #[tokio::test]
 async fn test_multi_repo_single_action_per_node_scheduling() {
-    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let temp_dir = create_executable_test_tempdir();
     let ws_path = temp_dir.path().join("controller_ws_multi");
     tokio::fs::create_dir_all(&ws_path)
         .await
@@ -637,7 +671,7 @@ edition = "2021"
 
 #[tokio::test]
 async fn test_e2e_exclusive_stage_isolation_and_drain() {
-    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let temp_dir = create_executable_test_tempdir();
     let ws_path = temp_dir.path().join("controller_ws_exclusive");
     tokio::fs::create_dir_all(&ws_path)
         .await
