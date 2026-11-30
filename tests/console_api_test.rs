@@ -3598,3 +3598,239 @@ async fn sse_repos_changed_on_catalog_mutations_and_private_confidentiality() {
     assert_eq!(anon_events[13]["pruned_count"], 1);
     assert_eq!(anon_events[13]["repos"], json!(["LMA1980/pub-push"]));
 }
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn refresh_repo_reconciles_prs_deleted_branches_and_ahead_by() {
+    let now = Utc::now();
+    let two_days_ago = now - ChronoDuration::days(2);
+    let twenty_days_ago = now - ChronoDuration::days(20);
+
+    let pulls_list = json!([
+        {
+            "number": 91,
+            "state": "closed",
+            "draft": false,
+            "merged_at": two_days_ago.to_rfc3339(),
+            "closed_at": two_days_ago.to_rfc3339(),
+            "updated_at": two_days_ago.to_rfc3339(),
+            "head": {
+                "ref": "feat/recent-merged-pr",
+                "sha": "1111111111111111111111111111111111111111",
+                "repo": { "full_name": "LMA1980/reconcile-test" }
+            },
+            "base": { "ref": "main" }
+        }
+    ]);
+    let pull_67 = json!({
+        "number": 67,
+        "state": "closed",
+        "draft": false,
+        "merged": true,
+        "merged_at": twenty_days_ago.to_rfc3339(),
+        "closed_at": twenty_days_ago.to_rfc3339(),
+        "updated_at": twenty_days_ago.to_rfc3339(),
+        "head": {
+            "ref": "feat/old-merged-pr",
+            "sha": "2222222222222222222222222222222222222222",
+            "repo": { "full_name": "LMA1980/reconcile-test" }
+        },
+        "base": { "ref": "main" }
+    });
+    let branches_list = json!([
+        { "name": "main", "commit": { "sha": SHA_CORE } },
+        { "name": "feat/integrated-no-pr", "commit": { "sha": "4444444444444444444444444444444444444444" } },
+        { "name": "feat/active-wip", "commit": { "sha": "5555555555555555555555555555555555555555" } }
+    ]);
+
+    let mock_app = Router::new()
+        .route(
+            "/repos/LMA1980/reconcile-test",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    json!({
+                        "full_name": "LMA1980/reconcile-test",
+                        "private": false,
+                        "visibility": "public",
+                        "default_branch": "main"
+                    })
+                    .to_string(),
+                )
+            }),
+        )
+        .route(
+            "/repos/LMA1980/reconcile-test/contents/{*path}",
+            get(|| async { (StatusCode::NOT_FOUND, "{}".to_string()) }),
+        )
+        .route(
+            "/repos/LMA1980/reconcile-test/branches",
+            get({
+                let branches_list = branches_list.clone();
+                move |axum::extract::Query(params): axum::extract::Query<
+                    BTreeMap<String, String>,
+                >| {
+                    let branches_list = branches_list.clone();
+                    async move {
+                        let page = params.get("page").map(String::as_str).unwrap_or("1");
+                        if page == "1" {
+                            (StatusCode::OK, branches_list.to_string())
+                        } else {
+                            (StatusCode::OK, "[]".to_string())
+                        }
+                    }
+                }
+            }),
+        )
+        .route(
+            "/repos/LMA1980/reconcile-test/pulls",
+            get({
+                let pulls_list = pulls_list.clone();
+                move || {
+                    let pulls_list = pulls_list.clone();
+                    async move { (StatusCode::OK, pulls_list.to_string()) }
+                }
+            }),
+        )
+        .route(
+            "/repos/LMA1980/reconcile-test/pulls/{number}",
+            get({
+                let pull_67 = pull_67.clone();
+                move |axum::extract::Path(num): axum::extract::Path<u32>| {
+                    let pull_67 = pull_67.clone();
+                    async move {
+                        if num == 67 {
+                            (StatusCode::OK, pull_67.to_string())
+                        } else {
+                            (StatusCode::NOT_FOUND, "{}".to_string())
+                        }
+                    }
+                }
+            }),
+        )
+        .route(
+            "/repos/LMA1980/reconcile-test/compare/{basehead}",
+            get(
+                |axum::extract::Path(basehead): axum::extract::Path<String>| async move {
+                    let ahead = if basehead.ends_with("feat/integrated-no-pr")
+                        || basehead.ends_with("feat%2Fintegrated-no-pr")
+                    {
+                        0
+                    } else {
+                        3
+                    };
+                    (StatusCode::OK, json!({ "ahead_by": ahead }).to_string())
+                },
+            ),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, mock_app).await.unwrap();
+    });
+
+    let cfg = ConsoleConfig {
+        github_api_url: Some(format!("http://{addr}")),
+        ..ConsoleConfig::default()
+    };
+    let console = ConsoleState::new(cfg);
+    let state = make_state(Some(API_KEY), console);
+    let app = create_router(state.clone());
+
+    // Seed branches via webhooks (open PRs #91, #67 and three feat/* push branches).
+    for (num, branch) in [(91, "feat/recent-merged-pr"), (67, "feat/old-merged-pr")] {
+        assert!(post_webhook(
+            &app,
+            "pull_request",
+            json!({
+                "action": "opened",
+                "number": num,
+                "repository": repo_obj("LMA1980/reconcile-test", false),
+                "sender": { "login": "LMA1980" },
+                "pull_request": {
+                    "number": num,
+                    "draft": false,
+                    "merged": false,
+                    "head": { "ref": branch, "sha": SHA_CORE, "repo": { "full_name": "LMA1980/reconcile-test" } },
+                    "base": { "ref": "main" }
+                }
+            }),
+        )
+        .await
+        .is_success());
+    }
+    for branch in [
+        "feat/deleted-no-pr",
+        "feat/integrated-no-pr",
+        "feat/active-wip",
+    ] {
+        assert!(post_webhook(
+            &app,
+            "push",
+            json!({
+                "ref": format!("refs/heads/{branch}"),
+                "after": SHA_CORE,
+                "created": true,
+                "repository": repo_obj("LMA1980/reconcile-test", false),
+                "sender": { "login": "LMA1980" },
+            }),
+        )
+        .await
+        .is_success());
+    }
+
+    // Before reconciliation, all 5 branches look live.
+    let rev_before = state.console.fabric_rev().await;
+    state
+        .console
+        .refresh_repo("LMA1980", "reconcile-test", None)
+        .await;
+    assert!(state.console.fabric_rev().await > rev_before);
+
+    let entry = state
+        .console
+        .entry("LMA1980", "reconcile-test")
+        .await
+        .unwrap();
+    assert!(entry.branches_reconciled_at.is_some());
+    assert!(
+        !entry.branches.contains_key("feat/old-merged-pr"),
+        "PR #67 merged >14d ago via get_pull fallback must be pruned"
+    );
+    assert!(
+        entry.deleted_branches.contains_key("feat/deleted-no-pr"),
+        "missing remote branch must be recorded in deleted_branches"
+    );
+
+    let (st, topo) = get_json(
+        &app,
+        "/api/repos/LMA1980/reconcile-test/topology",
+        Some(API_KEY),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let branches = topo["branches"].as_array().unwrap();
+    let by_ref: BTreeMap<&str, &Value> = branches
+        .iter()
+        .map(|b| (b["ref"].as_str().unwrap(), b))
+        .collect();
+
+    assert!(!by_ref.contains_key("feat/old-merged-pr"));
+
+    let recent = by_ref["feat/recent-merged-pr"];
+    assert_eq!(recent["pr_state"], "merged");
+    assert_eq!(recent["pr_number"], 91);
+    assert_eq!(recent["live"], false);
+
+    let deleted_no_pr = by_ref["feat/deleted-no-pr"];
+    assert_eq!(deleted_no_pr["live"], false);
+
+    let integrated = by_ref["feat/integrated-no-pr"];
+    assert_eq!(integrated["pr_state"], "merged");
+    assert_eq!(integrated["live"], false);
+
+    let wip = by_ref["feat/active-wip"];
+    assert_eq!(wip["pr_state"], "none");
+    assert_eq!(wip["live"], true);
+}

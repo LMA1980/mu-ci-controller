@@ -31,6 +31,8 @@ use github::{GitHubClient, GitHubError};
 const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
 /// GitHub truncates `push` payload commit lists at 20 entries.
 const PUSH_COMMIT_LIST_CAP: usize = 20;
+/// Cap `compare_ahead_by` checks per `refresh_repo` call to bound GitHub API usage.
+const MAX_COMPARE_AHEAD_CHECKS: usize = 30;
 
 // ============================================================================
 // Public JSON model
@@ -218,6 +220,8 @@ pub struct RepoEntry {
     #[serde(default)]
     pub metadata_refreshed_at: Option<DateTime<Utc>>,
     #[serde(default)]
+    pub branches_reconciled_at: Option<DateTime<Utc>>,
+    #[serde(default)]
     pub branches: BTreeMap<String, BranchEntry>,
     /// Recently deleted refs (kept for a day) so a still-queued job does not
     /// resurrect a deleted siding.
@@ -236,6 +240,7 @@ impl RepoEntry {
             submodules_ref: None,
             stations: None,
             metadata_refreshed_at: None,
+            branches_reconciled_at: None,
             branches: BTreeMap::new(),
             deleted_branches: BTreeMap::new(),
         }
@@ -252,6 +257,9 @@ impl RepoEntry {
     }
 
     pub(crate) fn is_stale(&self, ttl: Duration) -> bool {
+        if self.branches_reconciled_at.is_none() {
+            return true;
+        }
         match self.metadata_refreshed_at {
             None => true,
             Some(at) => (Utc::now() - at).to_std().map(|d| d > ttl).unwrap_or(false),
@@ -1229,14 +1237,75 @@ impl ConsoleState {
             }
         }
 
-        let (retired_now, discovered_event) = {
+        let repo_full = format!("{owner}/{repo}");
+        let mut reconciled_pulls: Option<Vec<github::PullSummary>> = None;
+        let mut reconciled_branches: Option<(BTreeMap<String, String>, bool)> = None;
+        if repo_visible_via_api {
+            if let Some(gh) = self.0.github.as_ref() {
+                let cached_pr_targets: Vec<u32> = {
+                    let reg = self.0.registry.read().await;
+                    reg.repos
+                        .get(&key)
+                        .map(|e| {
+                            e.branches
+                                .values()
+                                .filter(|b| {
+                                    matches!(b.pr_state, PrState::Open | PrState::Draft)
+                                        || (b.is_live() && b.pr_state == PrState::None)
+                                })
+                                .filter_map(|b| b.pr_number)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                let (pulls_res, branches_res) = tokio::join!(
+                    gh.list_pulls_recent(owner, repo),
+                    gh.list_branches(owner, repo)
+                );
+                match pulls_res {
+                    Ok(mut pulls) => {
+                        let seen_numbers: HashSet<u32> = pulls.iter().map(|p| p.number).collect();
+                        for pr_num in cached_pr_targets {
+                            if !seen_numbers.contains(&pr_num) {
+                                match gh.get_pull(owner, repo, pr_num).await {
+                                    Ok(pull) => pulls.push(pull),
+                                    Err(e) => debug!(
+                                        repo = %key,
+                                        pr = pr_num,
+                                        error = %e,
+                                        "GitHub get_pull fallback failed"
+                                    ),
+                                }
+                            }
+                        }
+                        reconciled_pulls = Some(pulls);
+                    }
+                    Err(e) => debug!(
+                        repo = %key,
+                        error = %e,
+                        "GitHub pulls reconciliation lookup failed"
+                    ),
+                }
+                match branches_res {
+                    Ok(branches) => reconciled_branches = Some(branches),
+                    Err(e) => debug!(
+                        repo = %key,
+                        error = %e,
+                        "GitHub branches reconciliation lookup failed"
+                    ),
+                }
+            }
+        }
+        let branch_reconcile_ok = reconciled_pulls.is_some() && reconciled_branches.is_some();
+
+        let (retired_now, discovered_event, compare_ctx) = {
             let mut reg = self.0.registry.write().await;
             if reg.retired_repos.contains_key(&key) {
                 let removed = reg.repos.remove(&key).is_some();
                 if removed {
                     reg.bump();
                 }
-                (Some(removed), None)
+                (Some(removed), None, None)
             } else {
                 let is_new_repo = !reg.repos.contains_key(&key);
                 let prev_public = reg
@@ -1264,7 +1333,47 @@ impl ConsoleState {
                     graph_changed |= entry.stations != st;
                     entry.stations = st;
                 }
-                entry.metadata_refreshed_at = Some(Utc::now());
+                let now = Utc::now();
+                entry.metadata_refreshed_at = Some(now);
+
+                let mut branch_changed = reconcile_entry_branches(
+                    entry,
+                    &repo_full,
+                    reconciled_pulls.as_deref(),
+                    reconciled_branches.as_ref(),
+                    now,
+                );
+                let compare_candidates: Vec<String> = if repo_visible_via_api {
+                    reconciled_branches
+                        .as_ref()
+                        .map(|(remote_heads, _)| {
+                            entry
+                                .branches
+                                .values()
+                                .filter(|b| {
+                                    b.is_live()
+                                        && b.ref_name.starts_with("feat/")
+                                        && b.pr_state == PrState::None
+                                        && remote_heads.contains_key(&b.ref_name)
+                                })
+                                .map(|b| b.ref_name.clone())
+                                .take(MAX_COMPARE_AHEAD_CHECKS)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let compare_ctx = if compare_candidates.is_empty() {
+                    branch_changed |= prune_archived_branches(entry, now);
+                    if branch_reconcile_ok {
+                        entry.branches_reconciled_at = Some(now);
+                    }
+                    None
+                } else {
+                    Some((entry.default_branch().to_string(), compare_candidates))
+                };
+
                 let now_public = entry.is_public();
                 let entry_owner = entry.owner.clone();
                 let entry_repo = entry.repo.clone();
@@ -1290,12 +1399,12 @@ impl ConsoleState {
                     };
                     Some((ev_public, data, public_data))
                 } else {
-                    if graph_changed {
+                    if graph_changed || branch_changed {
                         reg.bump();
                     }
                     None
                 };
-                (None, discovered_event)
+                (None, discovered_event, compare_ctx)
             }
         };
         if let Some(removed) = retired_now {
@@ -1303,6 +1412,46 @@ impl ConsoleState {
                 self.persist().await;
             }
             return;
+        }
+        if let Some((compare_base, candidates)) = compare_ctx {
+            let mut integrated_refs = Vec::new();
+            if let Some(gh) = self.0.github.as_ref() {
+                for head_ref in candidates {
+                    match gh
+                        .compare_ahead_by(owner, repo, &compare_base, &head_ref)
+                        .await
+                    {
+                        Ok(0) => integrated_refs.push(head_ref),
+                        Ok(_) => {}
+                        Err(e) => debug!(
+                            repo = %key,
+                            branch = %head_ref,
+                            error = %e,
+                            "GitHub compare_ahead_by check failed"
+                        ),
+                    }
+                }
+            }
+            let now = Utc::now();
+            let mut reg = self.0.registry.write().await;
+            if let Some(entry) = reg.repos.get_mut(&key) {
+                let mut changed = false;
+                for ref_name in integrated_refs {
+                    if let Some(b) = entry.branches.get_mut(&ref_name) {
+                        if b.is_live() && b.pr_state == PrState::None {
+                            b.pr_state = PrState::Merged;
+                            changed = true;
+                        }
+                    }
+                }
+                changed |= prune_archived_branches(entry, now);
+                if branch_reconcile_ok {
+                    entry.branches_reconciled_at = Some(now);
+                }
+                if changed {
+                    reg.bump();
+                }
+            }
         }
         if let Some((public, data, public_data)) = discovered_event {
             self.emit_with_public_data(ConsoleEventKind::ReposChanged, public, data, public_data);
@@ -1575,6 +1724,9 @@ impl ConsoleState {
                             if existing.stations.is_none() && rem_entry.stations.is_some() {
                                 existing.stations = rem_entry.stations;
                             }
+                            if rem_entry.branches_reconciled_at > existing.branches_reconciled_at {
+                                existing.branches_reconciled_at = rem_entry.branches_reconciled_at;
+                            }
                             for (b_key, b_val) in rem_entry.branches {
                                 existing.branches.insert(b_key, b_val);
                             }
@@ -1593,74 +1745,153 @@ impl ConsoleState {
                 .repos
                 .retain(|k, _| !reg_mut.retired_repos.contains_key(&k.to_ascii_lowercase()));
 
-            // Also synthesize RepoEntry and feat/** BranchEntry sidings from branch_snapshots & jobs
-            let mut discovered_refs: Vec<(String, String, Option<String>)> = Vec::new();
+            // Also synthesize RepoEntry and missing feat/** BranchEntry sidings from
+            // branch_snapshots & jobs without resurrecting deleted/archived entries or
+            // resetting retention timestamps.
+            struct StorageBranchInfo {
+                repo_full: String,
+                records: BTreeMap<String, JobRecord>,
+                fallback_ts: Option<DateTime<Utc>>,
+            }
+            let mut discovered_refs: BTreeMap<(String, String), StorageBranchInfo> =
+                BTreeMap::new();
             for snap in &branch_snaps {
-                if is_safe_repo_name(&snap.repo_name) {
-                    let sha = snap
-                        .latest_active_json
-                        .as_deref()
-                        .or(snap.latest_completed_json.as_deref())
-                        .and_then(|s| serde_json::from_str::<JobRecord>(s).ok())
-                        .map(|r| r.job.commit_sha);
-                    discovered_refs.push((
-                        snap.repo_name.clone(),
-                        normalize_ref(&snap.ref_name).to_string(),
-                        sha,
-                    ));
+                if !is_safe_repo_name(&snap.repo_name) {
+                    continue;
+                }
+                let Some((owner, repo)) = snap.repo_name.split_once('/') else {
+                    continue;
+                };
+                let key = (
+                    repo_key(owner, repo),
+                    normalize_ref(&snap.ref_name).to_string(),
+                );
+                let info = discovered_refs
+                    .entry(key)
+                    .or_insert_with(|| StorageBranchInfo {
+                        repo_full: snap.repo_name.clone(),
+                        records: BTreeMap::new(),
+                        fallback_ts: None,
+                    });
+                for raw in [
+                    snap.latest_completed_json.as_deref(),
+                    snap.latest_active_json.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if let Ok(rec) = serde_json::from_str::<JobRecord>(raw) {
+                        info.records.insert(rec.job.id.clone(), rec);
+                    }
+                }
+                for us in [
+                    snap.latest_active_queued_us,
+                    snap.latest_completed_queued_us,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if let Some(ts) = DateTime::from_timestamp_micros(us) {
+                        info.fallback_ts = Some(info.fallback_ts.map_or(ts, |cur| cur.max(ts)));
+                    }
                 }
             }
             for rec in &jobs {
-                if is_safe_repo_name(&rec.job.repo_name) {
-                    discovered_refs.push((
-                        rec.job.repo_name.clone(),
-                        normalize_ref(&rec.job.ref_name).to_string(),
-                        Some(rec.job.commit_sha.clone()).filter(|s| !s.is_empty()),
-                    ));
+                if !is_safe_repo_name(&rec.job.repo_name) {
+                    continue;
                 }
+                let Some((owner, repo)) = rec.job.repo_name.split_once('/') else {
+                    continue;
+                };
+                let key = (
+                    repo_key(owner, repo),
+                    normalize_ref(&rec.job.ref_name).to_string(),
+                );
+                let info = discovered_refs
+                    .entry(key)
+                    .or_insert_with(|| StorageBranchInfo {
+                        repo_full: rec.job.repo_name.clone(),
+                        records: BTreeMap::new(),
+                        fallback_ts: None,
+                    });
+                info.records.insert(rec.job.id.clone(), rec.clone());
             }
 
             let now = Utc::now();
-            for (repo_full, ref_norm, sha_opt) in discovered_refs {
-                let Some((owner, repo)) = repo_full.split_once('/') else {
-                    continue;
-                };
-                let key = repo_key(owner, repo);
-                if reg.retired_repos.contains_key(&key) {
+            for ((r_key, ref_norm), info) in discovered_refs {
+                if reg.retired_repos.contains_key(&r_key) {
                     continue;
                 }
+                let Some((owner, repo)) = info.repo_full.split_once('/') else {
+                    continue;
+                };
                 let entry = reg
                     .repos
-                    .entry(key)
+                    .entry(r_key)
                     .or_insert_with(|| RepoEntry::new(owner, repo));
                 let default_branch = entry.default_branch().to_string();
-                if ref_norm != default_branch
-                    && ref_norm.starts_with("feat/")
-                    && !entry.deleted_branches.contains_key(&ref_norm)
+                if ref_norm == default_branch
+                    || !ref_norm.starts_with("feat/")
+                    || entry.deleted_branches.contains_key(&ref_norm)
                 {
-                    let fork_stage = main_line_station(&jobs, &repo_full, &default_branch);
-                    entry
-                        .branches
-                        .entry(ref_norm.clone())
-                        .and_modify(|b| {
-                            if sha_opt.is_some() {
-                                b.head_sha = sha_opt.clone();
-                            }
-                            b.deleted_at = None;
-                            b.updated_at = now;
-                        })
-                        .or_insert_with(|| BranchEntry {
-                            ref_name: ref_norm,
+                    continue;
+                }
+                let has_active_job = info
+                    .records
+                    .values()
+                    .any(|r| matches!(r.status, JobStatus::Queued | JobStatus::Running { .. }));
+                let latest_job = info.records.values().max_by_key(|r| r.job.queued_at);
+                let sha_opt = latest_job
+                    .map(|r| r.job.commit_sha.clone())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        info.records
+                            .values()
+                            .filter(|r| !r.job.commit_sha.is_empty())
+                            .max_by_key(|r| r.job.queued_at)
+                            .map(|r| r.job.commit_sha.clone())
+                    });
+                let pr_number = latest_job
+                    .and_then(|r| r.job.pr_number)
+                    .or_else(|| {
+                        info.records
+                            .values()
+                            .filter_map(|r| r.job.pr_number.map(|n| (r.job.queued_at, n)))
+                            .max_by_key(|x| x.0)
+                            .map(|x| x.1)
+                    })
+                    .and_then(|n| u32::try_from(n).ok());
+                let job_ts = latest_job.map(|r| r.job.queued_at).or(info.fallback_ts);
+
+                match entry.branches.entry(ref_norm) {
+                    std::collections::btree_map::Entry::Occupied(mut occ) => {
+                        let b = occ.get_mut();
+                        if b.head_sha.is_none() && sha_opt.is_some() {
+                            b.head_sha = sha_opt;
+                        }
+                    }
+                    std::collections::btree_map::Entry::Vacant(vac) => {
+                        let Some(ts) = job_ts else {
+                            continue;
+                        };
+                        if !has_active_job && now - ts >= chrono::Duration::days(14) {
+                            continue;
+                        }
+                        let fork_stage = main_line_station(&jobs, &info.repo_full, &default_branch);
+                        let ref_name = vac.key().clone();
+                        vac.insert(BranchEntry {
+                            ref_name,
                             base_ref: default_branch,
                             fork_stage,
                             pr_state: PrState::None,
-                            pr_number: None,
+                            pr_number,
                             head_sha: sha_opt,
                             deleted_at: None,
                             push_count: 1,
-                            created_at: now,
-                            updated_at: now,
+                            created_at: ts,
+                            updated_at: ts,
                         });
+                    }
                 }
             }
 
@@ -1696,6 +1927,151 @@ pub fn spawn_reconciler(
 // ============================================================================
 // Helpers
 // ============================================================================
+
+fn pull_branch_key(pull: &github::PullSummary, repo_full: &str) -> String {
+    let head_repo = pull
+        .head
+        .repo
+        .as_ref()
+        .and_then(|r| r.full_name.as_deref())
+        .unwrap_or(repo_full);
+    if !head_repo.eq_ignore_ascii_case(repo_full) {
+        let head_owner = head_repo
+            .split_once('/')
+            .map(|(o, _)| o)
+            .unwrap_or(head_repo);
+        format!("{head_owner}:{}", pull.head.ref_name)
+    } else {
+        pull.head.ref_name.clone()
+    }
+}
+
+fn pull_pr_state(pull: &github::PullSummary) -> PrState {
+    if pull.merged_at.is_some() || pull.merged == Some(true) {
+        PrState::Merged
+    } else if pull.state.eq_ignore_ascii_case("closed") {
+        PrState::Closed
+    } else if pull.draft {
+        PrState::Draft
+    } else {
+        PrState::Open
+    }
+}
+
+fn pull_priority(pull: &github::PullSummary) -> (u8, Option<DateTime<Utc>>, u32) {
+    let active_tier = u8::from(matches!(
+        pull_pr_state(pull),
+        PrState::Open | PrState::Draft
+    ));
+    let ts = pull.updated_at.or(pull.merged_at).or(pull.closed_at);
+    (active_tier, ts, pull.number)
+}
+
+fn reconcile_entry_branches(
+    entry: &mut RepoEntry,
+    repo_full: &str,
+    pulls: Option<&[github::PullSummary]>,
+    branches: Option<&(BTreeMap<String, String>, bool)>,
+    now: DateTime<Utc>,
+) -> bool {
+    let mut changed = false;
+
+    if let Some(pull_list) = pulls {
+        let mut by_key: HashMap<String, &github::PullSummary> = HashMap::new();
+        let mut by_number: HashMap<u32, &github::PullSummary> = HashMap::new();
+        for pull in pull_list {
+            by_number.insert(pull.number, pull);
+            let key = pull_branch_key(pull, repo_full);
+            by_key
+                .entry(key)
+                .and_modify(|cur| {
+                    if pull_priority(pull) > pull_priority(cur) {
+                        *cur = pull;
+                    }
+                })
+                .or_insert(pull);
+        }
+
+        for b in entry.branches.values_mut() {
+            let key_match = by_key.get(&b.ref_name).copied();
+            let num_match = b.pr_number.and_then(|n| by_number.get(&n).copied());
+            let chosen = match (key_match, num_match) {
+                (Some(k), Some(n)) => {
+                    if pull_priority(k) >= pull_priority(n) {
+                        Some(k)
+                    } else {
+                        Some(n)
+                    }
+                }
+                (Some(k), None) => Some(k),
+                (None, Some(n)) => Some(n),
+                (None, None) => None,
+            };
+            let Some(pull) = chosen else {
+                continue;
+            };
+            let new_state = pull_pr_state(pull);
+            let prev_state = b.pr_state;
+            if b.pr_number != Some(pull.number)
+                || prev_state != new_state
+                || b.base_ref != pull.base.ref_name
+            {
+                b.pr_number = Some(pull.number);
+                b.base_ref = pull.base.ref_name.clone();
+                b.pr_state = new_state;
+                if matches!(new_state, PrState::Merged | PrState::Closed)
+                    && !matches!(prev_state, PrState::Merged | PrState::Closed)
+                {
+                    b.updated_at = pull
+                        .merged_at
+                        .or(pull.closed_at)
+                        .or(pull.updated_at)
+                        .unwrap_or(now);
+                }
+                changed = true;
+            }
+            if b.head_sha.is_none() && !pull.head.sha.is_empty() {
+                b.head_sha = Some(pull.head.sha.clone());
+            }
+        }
+    }
+
+    if let Some((remote_heads, is_complete)) = branches {
+        if *is_complete {
+            entry
+                .deleted_branches
+                .retain(|_, at| now - *at < chrono::Duration::days(1));
+        }
+        for b in entry.branches.values_mut() {
+            if *is_complete
+                && !b.ref_name.contains(':')
+                && b.deleted_at.is_none()
+                && !remote_heads.contains_key(&b.ref_name)
+            {
+                b.deleted_at = Some(b.updated_at);
+                entry.deleted_branches.insert(b.ref_name.clone(), now);
+                changed = true;
+            } else if b.head_sha.is_none() {
+                if let Some(sha) = remote_heads.get(&b.ref_name) {
+                    b.head_sha = Some(sha.clone());
+                }
+            }
+        }
+    }
+
+    changed
+}
+
+fn prune_archived_branches(entry: &mut RepoEntry, now: DateTime<Utc>) -> bool {
+    let before = entry.branches.len();
+    entry.branches.retain(|_, b| {
+        let is_archived = b.deleted_at.is_some()
+            || (matches!(b.pr_state, PrState::Merged | PrState::Closed)
+                && now - b.updated_at >= chrono::Duration::days(14));
+        b.is_listed_at(now) || !is_archived
+    });
+    entry.branches.len() != before
+}
 
 fn local_revs(git_ref: &str, default_ref: &str) -> Vec<String> {
     let mut revs = vec![git_ref.to_string()];
@@ -2416,5 +2792,274 @@ mod tests {
         assert!(b.is_live());
         assert_eq!(b.push_count, 2);
         assert_eq!(b.pr_state, PrState::None);
+    }
+
+    #[test]
+    fn reconcile_entry_branches_and_prune_unit() {
+        let now = Utc::now();
+        let mut entry = RepoEntry::new("LMA1980", "sample-repo");
+        entry.default_branch = Some("main".into());
+        entry.metadata_refreshed_at = Some(now);
+        assert!(
+            entry.is_stale(Duration::from_secs(3600)),
+            "branches_reconciled_at == None must make entry stale"
+        );
+        entry.branches_reconciled_at = Some(now);
+        assert!(!entry.is_stale(Duration::from_secs(3600)));
+
+        entry.branches.insert(
+            "feat/old-merged".into(),
+            BranchEntry {
+                ref_name: "feat/old-merged".into(),
+                base_ref: "main".into(),
+                fork_stage: None,
+                pr_state: PrState::Open,
+                pr_number: Some(91),
+                head_sha: None,
+                deleted_at: None,
+                push_count: 1,
+                created_at: now - chrono::Duration::days(25),
+                updated_at: now,
+            },
+        );
+        entry.branches.insert(
+            "feat/recent-closed".into(),
+            BranchEntry {
+                ref_name: "feat/recent-closed".into(),
+                base_ref: "main".into(),
+                fork_stage: None,
+                pr_state: PrState::Draft,
+                pr_number: Some(92),
+                head_sha: None,
+                deleted_at: None,
+                push_count: 1,
+                created_at: now - chrono::Duration::days(5),
+                updated_at: now,
+            },
+        );
+        entry.branches.insert(
+            "contrib:feat/fork".into(),
+            BranchEntry {
+                ref_name: "contrib:feat/fork".into(),
+                base_ref: "main".into(),
+                fork_stage: None,
+                pr_state: PrState::Open,
+                pr_number: Some(93),
+                head_sha: None,
+                deleted_at: None,
+                push_count: 1,
+                created_at: now - chrono::Duration::days(1),
+                updated_at: now,
+            },
+        );
+
+        let pulls = vec![
+            github::PullSummary {
+                number: 91,
+                state: "closed".into(),
+                draft: false,
+                merged: Some(true),
+                merged_at: Some(now - chrono::Duration::days(20)),
+                closed_at: Some(now - chrono::Duration::days(20)),
+                updated_at: Some(now - chrono::Duration::days(20)),
+                head: github::PullBranchRef {
+                    ref_name: "feat/old-merged".into(),
+                    sha: "1111aaaa".into(),
+                    repo: Some(github::PullRepoRef {
+                        full_name: Some("LMA1980/sample-repo".into()),
+                    }),
+                },
+                base: github::PullBranchRef {
+                    ref_name: "main".into(),
+                    sha: String::new(),
+                    repo: None,
+                },
+            },
+            github::PullSummary {
+                number: 92,
+                state: "closed".into(),
+                draft: false,
+                merged: Some(false),
+                merged_at: None,
+                closed_at: Some(now - chrono::Duration::days(3)),
+                updated_at: Some(now - chrono::Duration::days(3)),
+                head: github::PullBranchRef {
+                    ref_name: "feat/recent-closed".into(),
+                    sha: "2222bbbb".into(),
+                    repo: Some(github::PullRepoRef {
+                        full_name: Some("LMA1980/sample-repo".into()),
+                    }),
+                },
+                base: github::PullBranchRef {
+                    ref_name: "main".into(),
+                    sha: String::new(),
+                    repo: None,
+                },
+            },
+        ];
+        let mut remote_heads = BTreeMap::new();
+        remote_heads.insert("main".into(), "0000".into());
+
+        let changed = reconcile_entry_branches(
+            &mut entry,
+            "LMA1980/sample-repo",
+            Some(&pulls),
+            Some(&(remote_heads, true)),
+            now,
+        );
+        assert!(changed);
+
+        let old = entry.branches.get("feat/old-merged").unwrap();
+        assert_eq!(old.pr_state, PrState::Merged);
+        assert_eq!(old.deleted_at, Some(now - chrono::Duration::days(20)));
+        assert!(!old.is_listed_at(now));
+
+        let recent = entry.branches.get("feat/recent-closed").unwrap();
+        assert_eq!(recent.pr_state, PrState::Closed);
+        assert_eq!(recent.deleted_at, Some(now - chrono::Duration::days(3)));
+        assert!(recent.is_listed_at(now));
+
+        let fork = entry.branches.get("contrib:feat/fork").unwrap();
+        assert!(
+            fork.deleted_at.is_none(),
+            "fork branch must not be marked deleted by remote_heads check"
+        );
+
+        assert!(prune_archived_branches(&mut entry, now));
+        assert!(!entry.branches.contains_key("feat/old-merged"));
+        assert!(entry.branches.contains_key("feat/recent-closed"));
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn sync_from_storage_does_not_resurrect_deleted_or_reset_updated_at() {
+        let now = Utc::now();
+        let three_days_ago = now - chrono::Duration::days(3);
+        let twenty_days_ago = now - chrono::Duration::days(20);
+        let four_days_ago = now - chrono::Duration::days(4);
+
+        let job_store = JobStore::new(100, None);
+        let mk_job = |id: &str, ref_name: &str, sha: &str, ts: DateTime<Utc>, pr: Option<u64>| {
+            crate::job::Job {
+                id: id.into(),
+                event_type: "push".into(),
+                repo_name: "LMA1980/sample-repo".into(),
+                clone_url: String::new(),
+                commit_sha: sha.into(),
+                ref_name: ref_name.into(),
+                sender: "LMA1980".into(),
+                queued_at: ts,
+                pr_number: pr,
+            }
+        };
+
+        job_store
+            .enqueue_job(
+                mk_job(
+                    "j-del",
+                    "refs/heads/feat/recent-deleted",
+                    "aaaa1111",
+                    three_days_ago,
+                    Some(91),
+                ),
+                PathBuf::from("logs/j-del.log"),
+            )
+            .await;
+        let done = JobStatus::Completed {
+            duration_secs: 10,
+            exit_code: 0,
+        };
+        job_store.update_status("j-del", done.clone()).await;
+
+        job_store
+            .enqueue_job(
+                mk_job(
+                    "j-old",
+                    "refs/heads/feat/ancient-completed",
+                    "bbbb2222",
+                    twenty_days_ago,
+                    Some(67),
+                ),
+                PathBuf::from("logs/j-old.log"),
+            )
+            .await;
+        job_store.update_status("j-old", done.clone()).await;
+
+        job_store
+            .enqueue_job(
+                mk_job(
+                    "j-act",
+                    "refs/heads/feat/ancient-active",
+                    "cccc3333",
+                    twenty_days_ago,
+                    Some(71),
+                ),
+                PathBuf::from("logs/j-act.log"),
+            )
+            .await;
+
+        job_store
+            .enqueue_job(
+                mk_job(
+                    "j-new",
+                    "refs/heads/feat/new-from-job",
+                    "dddd4444",
+                    four_days_ago,
+                    Some(99),
+                ),
+                PathBuf::from("logs/j-new.log"),
+            )
+            .await;
+        job_store.update_status("j-new", done).await;
+
+        let mut seed_entry = RepoEntry::new("LMA1980", "sample-repo");
+        seed_entry.branches.insert(
+            "feat/recent-deleted".into(),
+            BranchEntry {
+                ref_name: "feat/recent-deleted".into(),
+                base_ref: "main".into(),
+                fork_stage: None,
+                pr_state: PrState::Merged,
+                pr_number: Some(91),
+                head_sha: None,
+                deleted_at: Some(three_days_ago),
+                push_count: 1,
+                created_at: three_days_ago,
+                updated_at: three_days_ago,
+            },
+        );
+        let mut seed_reg = Registry::default();
+        seed_reg
+            .repos
+            .insert(repo_key("LMA1980", "sample-repo"), seed_entry);
+        let encoded = serde_json::to_string(&seed_reg).unwrap();
+        job_store.storage().save_console_registry(&encoded);
+
+        let console = ConsoleState::new(ConsoleConfig::default());
+        console.sync_from_storage(&job_store, false).await;
+
+        let entry = console.entry("LMA1980", "sample-repo").await.unwrap();
+        let recent_del = entry.branches.get("feat/recent-deleted").unwrap();
+        assert_eq!(recent_del.deleted_at, Some(three_days_ago));
+        assert_eq!(recent_del.updated_at, three_days_ago);
+        assert_eq!(recent_del.pr_state, PrState::Merged);
+        assert_eq!(recent_del.head_sha.as_deref(), Some("aaaa1111"));
+
+        assert!(
+            !entry.branches.contains_key("feat/ancient-completed"),
+            "historical completed ref >= 14 days old must not be resurrected"
+        );
+
+        let ancient_active = entry
+            .branches
+            .get("feat/ancient-active")
+            .expect("active queued job ref must be retained");
+        assert_eq!(ancient_active.pr_number, Some(71));
+        assert_eq!(ancient_active.created_at, twenty_days_ago);
+
+        let new_from_job = entry.branches.get("feat/new-from-job").unwrap();
+        assert_eq!(new_from_job.pr_number, Some(99));
+        assert_eq!(new_from_job.created_at, four_days_ago);
+        assert_eq!(new_from_job.updated_at, four_days_ago);
     }
 }
