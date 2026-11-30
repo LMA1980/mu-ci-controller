@@ -3,7 +3,9 @@
 //!
 //! The base URL is configurable so tests can point it at a local mock server.
 
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// Errors that distinguish "definitely absent" (`NotFound`) from transport or
@@ -35,6 +37,60 @@ struct ContentEntry {
     #[serde(rename = "type")]
     kind: String,
     sha: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct BranchItem {
+    name: String,
+    commit: BranchCommit,
+}
+
+#[derive(Debug, Deserialize)]
+struct BranchCommit {
+    sha: String,
+}
+
+/// Head repository metadata subset inside a GitHub pull request ref.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct PullRepoRef {
+    #[serde(default)]
+    pub full_name: Option<String>,
+}
+
+/// Branch ref subset inside a GitHub pull request (`head` or `base`).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct PullBranchRef {
+    #[serde(rename = "ref")]
+    pub ref_name: String,
+    #[serde(default)]
+    pub sha: String,
+    #[serde(default)]
+    pub repo: Option<PullRepoRef>,
+}
+
+/// Pull request metadata subset returned by `GET /repos/{owner}/{repo}/pulls`
+/// and `GET /repos/{owner}/{repo}/pulls/{number}`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct PullSummary {
+    pub number: u32,
+    pub state: String,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub merged: Option<bool>,
+    #[serde(default)]
+    pub merged_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub closed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub updated_at: Option<DateTime<Utc>>,
+    pub head: PullBranchRef,
+    pub base: PullBranchRef,
+}
+
+#[derive(Debug, Deserialize)]
+struct CompareResponse {
+    ahead_by: u32,
 }
 
 #[derive(Clone)]
@@ -153,6 +209,103 @@ impl GitHubClient {
             Err(GitHubError::NotFound)
         }
     }
+
+    /// `GET /repos/{owner}/{repo}/branches?per_page=100&page=1..=5`.
+    /// Returns `(branch_name -> head_sha, is_complete)` where `is_complete` is `true`
+    /// when the final fetched page returned fewer than 100 items.
+    pub async fn list_branches(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> Result<(BTreeMap<String, String>, bool), GitHubError> {
+        const PER_PAGE: usize = 100;
+        const MAX_PAGES: u8 = 5;
+        let mut heads = BTreeMap::new();
+        let mut is_complete = false;
+        for page in 1..=MAX_PAGES {
+            let url = format!(
+                "{}/repos/{}/{}/branches?per_page={}&page={}",
+                self.base_url, owner, repo, PER_PAGE, page
+            );
+            let items = self
+                .send(&url, "application/vnd.github+json")
+                .await?
+                .json::<Vec<BranchItem>>()
+                .await
+                .map_err(|e| GitHubError::Api(e.to_string()))?;
+            let count = items.len();
+            for item in items {
+                heads.insert(item.name, item.commit.sha);
+            }
+            if count < PER_PAGE {
+                is_complete = true;
+                break;
+            }
+        }
+        Ok((heads, is_complete))
+    }
+
+    /// `GET /repos/{owner}/{repo}/pulls?state=all&sort=updated&direction=desc&per_page=100`.
+    pub async fn list_pulls_recent(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> Result<Vec<PullSummary>, GitHubError> {
+        let url = format!(
+            "{}/repos/{}/{}/pulls?state=all&sort=updated&direction=desc&per_page=100",
+            self.base_url, owner, repo
+        );
+        self.send(&url, "application/vnd.github+json")
+            .await?
+            .json::<Vec<PullSummary>>()
+            .await
+            .map_err(|e| GitHubError::Api(e.to_string()))
+    }
+
+    /// `GET /repos/{owner}/{repo}/pulls/{number}`.
+    pub async fn get_pull(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u32,
+    ) -> Result<PullSummary, GitHubError> {
+        let url = format!(
+            "{}/repos/{}/{}/pulls/{}",
+            self.base_url, owner, repo, number
+        );
+        self.send(&url, "application/vnd.github+json")
+            .await?
+            .json::<PullSummary>()
+            .await
+            .map_err(|e| GitHubError::Api(e.to_string()))
+    }
+
+    /// `GET /repos/{owner}/{repo}/compare/{base}...{head}` returning `ahead_by`.
+    pub async fn compare_ahead_by(
+        &self,
+        owner: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<u32, GitHubError> {
+        let mut parsed =
+            url::Url::parse(&self.base_url).map_err(|e| GitHubError::Api(e.to_string()))?;
+        let basehead = format!("{base}...{head}");
+        {
+            let mut segs = parsed
+                .path_segments_mut()
+                .map_err(|()| GitHubError::Api("invalid base URL for compare".to_string()))?;
+            segs.pop_if_empty();
+            segs.extend(["repos", owner, repo, "compare", &basehead]);
+        }
+        let resp = self
+            .send(parsed.as_str(), "application/vnd.github+json")
+            .await?
+            .json::<CompareResponse>()
+            .await
+            .map_err(|e| GitHubError::Api(e.to_string()))?;
+        Ok(resp.ahead_by)
+    }
 }
 
 #[cfg(test)]
@@ -172,5 +325,26 @@ mod tests {
             canonical.full_name.as_deref(),
             Some("LMA1980/mu-ci-controller")
         );
+    }
+
+    #[test]
+    fn pull_summary_deserializes_merged_and_deleted_fork() {
+        let raw = r#"{
+            "number": 91,
+            "state": "closed",
+            "draft": false,
+            "merged_at": "2026-10-01T12:00:00Z",
+            "closed_at": "2026-10-01T12:00:00Z",
+            "updated_at": "2026-10-01T12:00:00Z",
+            "head": { "ref": "feat/old", "sha": "abcdef", "repo": null },
+            "base": { "ref": "main" }
+        }"#;
+        let pull: PullSummary = serde_json::from_str(raw).unwrap();
+        assert_eq!(pull.number, 91);
+        assert_eq!(pull.state, "closed");
+        assert!(pull.merged_at.is_some());
+        assert_eq!(pull.head.ref_name, "feat/old");
+        assert!(pull.head.repo.is_none());
+        assert_eq!(pull.base.ref_name, "main");
     }
 }
