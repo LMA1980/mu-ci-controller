@@ -93,6 +93,7 @@ pub fn build_controller_daemon_sandbox_spec(
         PathBuf::from("/lib64"),
         PathBuf::from("/usr/lib"),
         PathBuf::from("/usr/lib64"),
+        PathBuf::from("/usr/libexec"),
     ];
     push_unique_abs(&mut exec_paths, config.workspace_dir.clone());
 

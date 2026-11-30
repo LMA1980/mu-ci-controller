@@ -2129,7 +2129,7 @@ dependencies = [
 [[package]]
 name = "mu-ci-worker"
 version = "0.2.0"
-source = "git+https://github.com/LMA1980/mu-ci-worker.git?branch=main#cc84169e6917dbbbdc549709a79c56f1f25a15d7"
+source = "git+https://github.com/LMA1980/mu-ci-worker.git?branch=main#9b57b37992b45080ac7c0036b391a4ad4b7403ac"
 dependencies = [
  "arrow",
  "chrono",
