@@ -6,6 +6,7 @@ use mu_ci_controller::job::{Job, JobStatus, JobStore, StageStatus};
 use mu_ci_controller::scheduler::DAGScheduler;
 use mu_ci_controller::webhook::AppState;
 use mu_ci_worker::config::{IsolationMode, WorkerConfig};
+use mu_ci_worker::sandbox::WorkerSandboxRunner;
 use mu_ci_worker::worker::WorkerAgent;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,13 +15,104 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::time::sleep;
 
+/// Create an executable temporary directory for E2E worker workspaces (avoiding `noexec` `/tmp` mounts on Linux).
+fn create_executable_test_tempdir() -> tempfile::TempDir {
+    let candidate = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe().ok().and_then(|exe| {
+                exe.ancestors()
+                    .find(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n == "target" || n == "target_shared")
+                    })
+                    .map(PathBuf::from)
+            })
+        });
+    if let Some(target_root) = candidate {
+        let exec_tmp = target_root.join("e2e_cluster_tmp");
+        if std::fs::create_dir_all(&exec_tmp).is_ok() {
+            if let Ok(td) = tempfile::tempdir_in(&exec_tmp) {
+                return td;
+            }
+        }
+    }
+    tempfile::tempdir().expect("tempdir")
+}
+
+/// Build an isolated test [`WorkerAgent`] backed by a temporary operator ceiling inside `cfg.workspace_dir`.
+fn build_test_worker(cfg: WorkerConfig) -> WorkerAgent {
+    let mut write_prefixes = vec!["/tmp".to_string(), cfg.workspace_dir.display().to_string()];
+    let mut exec_prefixes = vec![
+        "/bin".to_string(),
+        "/usr".to_string(),
+        "/opt".to_string(),
+        "/lib".to_string(),
+        "/lib64".to_string(),
+        "/usr/lib".to_string(),
+        "/usr/lib64".to_string(),
+        cfg.workspace_dir.display().to_string(),
+    ];
+    if let Ok(cargo_home) = std::env::var("CARGO_HOME") {
+        let t = cargo_home.trim();
+        if t.starts_with('/') {
+            write_prefixes.push(t.to_string());
+            exec_prefixes.push(t.to_string());
+        }
+    }
+    if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
+        let t = target_dir.trim();
+        if t.starts_with('/') {
+            write_prefixes.push(t.to_string());
+            exec_prefixes.push(t.to_string());
+        }
+    }
+    if let Ok(rustup_home) = std::env::var("RUSTUP_HOME") {
+        let t = rustup_home.trim();
+        if t.starts_with('/') {
+            exec_prefixes.push(t.to_string());
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let t = home.trim();
+        if t.starts_with('/') {
+            let hp = PathBuf::from(t);
+            write_prefixes.push(hp.join(".cargo").display().to_string());
+            write_prefixes.push(hp.join(".cache").display().to_string());
+            exec_prefixes.push(hp.join(".cargo").display().to_string());
+            exec_prefixes.push(hp.join(".rustup").display().to_string());
+            exec_prefixes.push(hp.join(".local").display().to_string());
+        }
+    }
+    let ceiling_path = cfg.workspace_dir.join("test_ceiling.yml");
+    let ceiling_yaml = format!(
+        "node_id: {}\narch: {}\nallowed_backends: [Kernel]\nallowed_read_prefixes: [/]\nallowed_write_prefixes: [{}]\nallowed_exec_prefixes: [{}]\nallowed_egress_cidrs: []\nmax_memlock_kb: 65536\nmax_cpu_cores: 4\nmax_memory_mb: 8192\nmax_pids: 512\nallow_spacemit_ai_thread: false\n",
+        cfg.node_id,
+        cfg.arch,
+        write_prefixes.join(", "),
+        exec_prefixes.join(", "),
+    );
+    std::fs::write(&ceiling_path, ceiling_yaml).expect("write test ceiling.yml");
+
+    let sandbox_runner = WorkerSandboxRunner::with_custom_paths(
+        cfg.node_id.clone(),
+        cfg.arch.clone(),
+        ceiling_path,
+        cfg.workspace_dir.join("set_ai_thread"),
+    )
+    .with_workspace_dir(cfg.workspace_dir.clone());
+    WorkerAgent::new(cfg).with_sandbox_runner(sandbox_runner)
+}
+
 #[tokio::test]
 async fn test_end_to_end_distributed_dag_execution() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("mu_ci_worker=debug,mu_ci_controller=debug,mu_ci_ipc=debug")
         .try_init();
 
-    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let temp_dir = create_executable_test_tempdir();
     let ws_path = temp_dir.path().join("controller_ws");
     tokio::fs::create_dir_all(&ws_path)
         .await
@@ -191,10 +283,11 @@ on_action:
         use_btrfs: false,
         isolation_mode: IsolationMode::None,
         rust_semver: None,
+        ..WorkerConfig::default()
     };
 
     let (_shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-    let worker = WorkerAgent::new(worker_config);
+    let worker = build_test_worker(worker_config);
     tokio::spawn(async move {
         let _ = worker.connect_and_process(&mut shutdown_rx).await;
     });
@@ -312,7 +405,7 @@ on_action:
 
 #[tokio::test]
 async fn test_multi_repo_single_action_per_node_scheduling() {
-    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let temp_dir = create_executable_test_tempdir();
     let ws_path = temp_dir.path().join("controller_ws_multi");
     tokio::fs::create_dir_all(&ws_path)
         .await
@@ -494,9 +587,10 @@ edition = "2021"
             use_btrfs: false,
             isolation_mode: IsolationMode::None,
             rust_semver: None,
+            ..WorkerConfig::default()
         };
         let (_shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-        let worker = WorkerAgent::new(worker_config);
+        let worker = build_test_worker(worker_config);
         tokio::spawn(async move {
             let _ = worker.connect_and_process(&mut shutdown_rx).await;
         });
@@ -577,7 +671,7 @@ edition = "2021"
 
 #[tokio::test]
 async fn test_e2e_exclusive_stage_isolation_and_drain() {
-    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let temp_dir = create_executable_test_tempdir();
     let ws_path = temp_dir.path().join("controller_ws_exclusive");
     tokio::fs::create_dir_all(&ws_path)
         .await
@@ -850,9 +944,10 @@ edition = "2021"
         use_btrfs: false,
         isolation_mode: IsolationMode::None,
         rust_semver: None,
+        ..WorkerConfig::default()
     };
     let (_shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-    let worker = WorkerAgent::new(worker_config);
+    let worker = build_test_worker(worker_config);
     tokio::spawn(async move {
         let _ = worker.connect_and_process(&mut shutdown_rx).await;
     });

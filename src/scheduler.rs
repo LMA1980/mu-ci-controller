@@ -37,10 +37,16 @@ pub fn sandbox_req_to_ipc_spec(
     req: &SandboxProfileRequirement,
 ) -> SandboxConstraintSpec {
     let network_mode = if req.allow_network {
-        if req.allowed_egress_hosts.is_empty() {
+        let egress_hosts: Vec<String> = req
+            .allowed_egress_hosts
+            .iter()
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+            .collect();
+        if egress_hosts.is_empty() {
             NetworkEgressMode::RestrictedCidrs(vec!["0.0.0.0/0".to_string()])
         } else {
-            NetworkEgressMode::RestrictedCidrs(req.allowed_egress_hosts.clone())
+            NetworkEgressMode::RestrictedCidrs(egress_hosts)
         }
     } else {
         NetworkEgressMode::Offline
@@ -49,20 +55,20 @@ pub fn sandbox_req_to_ipc_spec(
     let read_paths = req
         .readable_dirs
         .iter()
-        .filter(|p| p.starts_with('/'))
-        .cloned()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
         .collect();
     let write_paths = req
         .writable_dirs
         .iter()
-        .filter(|p| p.starts_with('/'))
-        .cloned()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
         .collect();
     let exec_paths = req
         .exec_binaries
         .iter()
-        .filter(|p| p.starts_with('/'))
-        .cloned()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
         .collect();
 
     SandboxConstraintSpec {
@@ -129,7 +135,7 @@ pub fn build_v3_stage_dispatch_task(
         })?;
 
         let sandbox_req = adapter.sandbox_profile(&inv);
-        let profile_name = task_cfg.sandbox_profile.as_deref().unwrap_or("default");
+        let profile_name = task_cfg.sandbox_profile.as_deref().unwrap_or("");
         let sandbox_spec = sandbox_req_to_ipc_spec(profile_name, &sandbox_req);
 
         let env_pairs: Vec<(String, String)> = task_cfg
@@ -5285,21 +5291,59 @@ pub async fn trigger_post_ci_cd_pipeline(job: &Job, repo_workspace: &Path) -> bo
     ]);
     let tls_ca_path = first_non_empty_env(&[
         "MUREGIST_TLS_CA",
+        "MU_CD_CONTROLLER_TLS_CA",
+        "MU_CD_TLS_CA",
         "MU_CI_CONTROLLER_TLS_CA",
         "ACTION_RUNNER_TLS_CA",
-    ]);
+    ])
+    .or_else(|| {
+        [
+            "/etc/mu-ci-controller/tls/ca.crt",
+            "/etc/action-runner/tls/ca.crt",
+        ]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+        .map(ToOwned::to_owned)
+    });
     let tls_cert_path = first_non_empty_env(&[
         "MUREGIST_TLS_CERT",
+        "MU_CD_CONTROLLER_TLS_CERT",
+        "MU_CD_TLS_CERT",
         "MU_CI_CONTROLLER_TLS_CERT",
         "ACTION_RUNNER_TLS_CERT",
-    ]);
+    ])
+    .or_else(|| {
+        [
+            "/etc/mu-ci-controller/tls/client.crt",
+            "/etc/mu-ci-controller/tls/server.crt",
+            "/etc/action-runner/tls/client.crt",
+            "/etc/action-runner/tls/server.crt",
+        ]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+        .map(ToOwned::to_owned)
+    });
     let tls_key_path = first_non_empty_env(&[
         "MUREGIST_TLS_KEY",
+        "MU_CD_CONTROLLER_TLS_KEY",
+        "MU_CD_TLS_KEY",
         "MU_CI_CONTROLLER_TLS_KEY",
         "ACTION_RUNNER_TLS_KEY",
-    ]);
+    ])
+    .or_else(|| {
+        [
+            "/etc/mu-ci-controller/tls/client.key",
+            "/etc/mu-ci-controller/tls/server.key",
+            "/etc/action-runner/tls/client.key",
+            "/etc/action-runner/tls/server.key",
+        ]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+        .map(ToOwned::to_owned)
+    });
     let muconde_url = first_non_empty_env(&[
         "MU_CD_CONTROLLER_API_URL",
+        "MU_CD_CONTROLLER_URL",
         "MU_CD_API_URL",
         "MUCONDE_CD_API_URL",
     ]);
@@ -5515,14 +5559,20 @@ pub async fn trigger_post_ci_cd_pipeline_with_config(
         deploy_payload["bundle_id"] = serde_json::Value::String(id.to_string());
     }
 
-    match client
+    let mut deploy_req = client
         .post(&deploy_url)
         .header("Authorization", format!("Bearer {token}"))
         .header("traceparent", &traceparent)
-        .json(&deploy_payload)
-        .send()
-        .await
+        .json(&deploy_payload);
+    if let Some(san) = effective_san
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
+        deploy_req = deploy_req.header("x-client-cert-san", san);
+    }
+
+    match deploy_req.send().await {
         Ok(resp) if resp.status().is_success() => {
             info!(
                 job_id = %job.id,
@@ -5632,6 +5682,12 @@ mod tests {
             1200,
         )
         .expect("Dispatch task should build successfully");
+
+        assert!(dispatch
+            .tasks
+            .iter()
+            .all(|t| t.sandbox.profile_name.is_empty()));
+        assert!(dispatch.sandbox_constraints.profile_name.is_empty());
 
         assert_eq!(dispatch.job_id, "job-42");
         assert_eq!(dispatch.stage_id, "stage-ci");
@@ -6802,6 +6858,45 @@ on_action:
         )
         .unwrap();
         assert_eq!(picked.bytes, riscv_elf);
+    }
+
+    #[test]
+    fn test_sandbox_req_to_ipc_spec_preserves_relative_paths_bare_bins_and_egress() {
+        let req = SandboxProfileRequirement {
+            readable_dirs: vec![".".to_string(), "/usr".to_string()],
+            writable_dirs: vec!["target".to_string(), "dist".to_string()],
+            exec_binaries: vec!["cargo".to_string(), "/usr/bin/git".to_string()],
+            allow_network: true,
+            allowed_egress_hosts: vec!["192.0.2.10/32".to_string(), "198.51.100.0/24".to_string()],
+            required_memlock_kb: 4096,
+        };
+        let spec = sandbox_req_to_ipc_spec("", &req);
+        assert_eq!(spec.profile_name, "");
+        assert_eq!(spec.read_paths, vec![".".to_string(), "/usr".to_string()]);
+        assert_eq!(
+            spec.write_paths,
+            vec!["target".to_string(), "dist".to_string()]
+        );
+        assert_eq!(
+            spec.exec_paths,
+            vec!["cargo".to_string(), "/usr/bin/git".to_string()]
+        );
+        assert_eq!(
+            spec.network_mode,
+            NetworkEgressMode::RestrictedCidrs(vec![
+                "192.0.2.10/32".to_string(),
+                "198.51.100.0/24".to_string()
+            ])
+        );
+
+        let offline_req = SandboxProfileRequirement {
+            allow_network: false,
+            allowed_egress_hosts: vec!["192.0.2.10/32".to_string()],
+            ..req
+        };
+        let offline_spec = sandbox_req_to_ipc_spec("strict", &offline_req);
+        assert_eq!(offline_spec.profile_name, "strict");
+        assert_eq!(offline_spec.network_mode, NetworkEgressMode::Offline);
     }
 
     #[test]
