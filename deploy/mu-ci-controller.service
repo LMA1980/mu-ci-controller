@@ -13,13 +13,26 @@ ExecStart=/usr/local/bin/mu-ci-controller
 Restart=always
 RestartSec=5
 
+MemoryMax=4G
+TasksMax=512
+LimitMEMLOCK=67108864
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SELinuxContext=-system_u:system_r:mu_ci_controller_t:s0
+AppArmorProfile=-usr.local.bin.mu-ci-controller
 
 ReadWritePaths=/var/lib/mu-ci-controller
 InaccessiblePaths=/etc/shadow /root

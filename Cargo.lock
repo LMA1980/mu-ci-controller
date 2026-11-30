@@ -625,6 +625,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "core-foundation"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2a6cd9ae233e7f62ba4e9353e81a88df7fc8a5987b8d445b4d90c879bd156f6"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
+]
+
+[[package]]
 name = "core-foundation-sys"
 version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2039,6 +2049,7 @@ dependencies = [
  "hyper-util",
  "mu-auth",
  "mu-ci-ipc",
+ "mu-ci-isolation",
  "mu-ci-tools",
  "mu-ci-worker",
  "mu-observable-ipc",
@@ -2076,7 +2087,7 @@ dependencies = [
 [[package]]
 name = "mu-ci-ipc"
 version = "0.1.1"
-source = "git+https://github.com/LMA1980/mu-ci-ipc.git?branch=main#d12e4534dea9a1ead292401940462799b73f2b33"
+source = "git+https://github.com/LMA1980/mu-ci-ipc.git?branch=main#a3350dabd9502ef27d1e9c7c131a994c7d4bfa92"
 dependencies = [
  "arrow",
  "bytes",
@@ -2093,7 +2104,7 @@ dependencies = [
 [[package]]
 name = "mu-ci-isolation"
 version = "0.1.1"
-source = "git+https://github.com/LMA1980/mu-ci-isolation.git?branch=main#51cedc1bb531ce911a26d2a84098a40079d77356"
+source = "git+https://github.com/LMA1980/mu-ci-isolation.git?rev=198a89b8583163f38868a6081499355ee86708cd#198a89b8583163f38868a6081499355ee86708cd"
 dependencies = [
  "landlock",
  "libc",
@@ -2108,7 +2119,7 @@ dependencies = [
 [[package]]
 name = "mu-ci-tools"
 version = "0.1.1"
-source = "git+https://github.com/LMA1980/mu-ci-tools.git?branch=main#607d12f244406f5febd56a6cf0c65cbb7832b765"
+source = "git+https://github.com/LMA1980/mu-ci-tools.git?branch=main#1261ac6bc9880495d8b95400f8ad34c3f25be766"
 dependencies = [
  "serde",
  "serde_json",
@@ -2118,7 +2129,7 @@ dependencies = [
 [[package]]
 name = "mu-ci-worker"
 version = "0.2.0"
-source = "git+https://github.com/LMA1980/mu-ci-worker.git?branch=main#34f3af5034fe03d99106c33cdf8d521f99ba5ff6"
+source = "git+https://github.com/LMA1980/mu-ci-worker.git?branch=main#7e6f5440b8093a17b80ae2a3f5b01423ca7735ed"
 dependencies = [
  "arrow",
  "chrono",
@@ -2129,11 +2140,15 @@ dependencies = [
  "mu-ci-isolation",
  "mu-ci-tools",
  "mu-observable-ipc",
+ "rustls",
+ "rustls-pemfile",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "serde_yaml",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.26.2",
  "tracing",
  "tracing-subscriber",
@@ -2143,7 +2158,7 @@ dependencies = [
 [[package]]
 name = "mu-observable-ipc"
 version = "0.1.1"
-source = "git+https://github.com/LMA1980/mu-observable-ipc.git?branch=main#14cec3d00097e4f81418d3adf5f78e2f1fdb1d2f"
+source = "git+https://github.com/LMA1980/mu-observable-ipc.git?branch=main#8d9ad38751226386b1b2924ca9021f44475bdd64"
 dependencies = [
  "arrow",
  "bytes",
@@ -2319,6 +2334,12 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+
+[[package]]
+name = "openssl-probe"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "p256"
@@ -2902,6 +2923,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustls-native-certs"
+version = "0.8.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a073f5dc7469f984c52ad2752b63b0807745133b6de880b7b64c1ac4c48aec4"
+dependencies = [
+ "openssl-probe",
+ "rustls-pki-types",
+ "schannel",
+ "security-framework",
+]
+
+[[package]]
 name = "rustls-pemfile"
 version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2963,6 +2996,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "schannel"
+version = "0.1.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cb23c424d8ee841bb4d813677ca237e2a610067d594fec130f87d6093495ab5"
+dependencies = [
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "schemars"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3010,6 +3052,29 @@ dependencies = [
  "hybrid-array",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "security-framework"
+version = "3.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d"
+dependencies = [
+ "bitflags 2.13.2",
+ "core-foundation",
+ "core-foundation-sys",
+ "libc",
+ "security-framework-sys",
+]
+
+[[package]]
+name = "security-framework-sys"
+version = "2.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ce2691df843ecc5d231c0b14ece2acc3efb62c0a398c7e1d875f3983ce020e3"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
 ]
 
 [[package]]
@@ -3369,7 +3434,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -3545,7 +3610,11 @@ checksum = "7a9daff607c6d2bf6c16fd681ccb7eecc83e4e2cdc1ca067ffaadfca5de7f084"
 dependencies = [
  "futures-util",
  "log",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "tokio",
+ "tokio-rustls",
  "tungstenite 0.26.2",
 ]
 
@@ -3719,6 +3788,8 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.9.5",
+ "rustls",
+ "rustls-pki-types",
  "sha1 0.10.7",
  "thiserror 2.0.21",
  "utf-8",
@@ -4014,7 +4085,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
