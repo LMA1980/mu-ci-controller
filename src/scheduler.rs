@@ -673,6 +673,9 @@ impl DAGScheduler {
             .collect();
 
         let mut leased_slots: HashMap<String, String> = HashMap::new(); // stage_id -> node_id
+        let mut advisory_emitted: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let dag_policy = crate::dag_priority::SchedulerPolicyConfig::default();
 
         loop {
             let mut job_record = match self.job_store.get_job(&job.id).await {
@@ -761,6 +764,70 @@ impl DAGScheduler {
                         }
                         leased_slots.remove(&stage.id);
                         stage_state_changed = true;
+                    } else if let StageStatus::Running {
+                        node_id,
+                        started_at,
+                        ..
+                    } = &stage.status
+                    {
+                        let elapsed_secs = (Utc::now() - *started_at).num_seconds().max(0) as u64;
+                        let (arch, cluster) = self
+                            .cluster
+                            .node_arch_and_cluster(node_id)
+                            .await
+                            .unwrap_or_else(|| {
+                                (
+                                    "unknown".to_string(),
+                                    crate::dag_priority::CpuCluster::Generic,
+                                )
+                            });
+                        let eta = self.job_store.predict_stage_eta(
+                            &job.repo_name,
+                            &stage.id,
+                            &arch,
+                            cluster.as_str(),
+                        );
+                        let stage_timeout = stages_by_id
+                            .get(&stage.id)
+                            .and_then(|cfg| {
+                                cfg.tasks
+                                    .iter()
+                                    .filter_map(|tid| {
+                                        workflow.tasks.get(tid).and_then(|t| t.timeout_seconds)
+                                    })
+                                    .max()
+                            })
+                            .unwrap_or(self.config.job_timeout_seconds);
+                        if let Some(advisory) = crate::conformal::evaluate_runtime_anomaly_advisory(
+                            &stage.id,
+                            elapsed_secs,
+                            &eta,
+                            stage_timeout,
+                        ) {
+                            if advisory.within_timeout && advisory_emitted.insert(stage.id.clone())
+                            {
+                                warn!(
+                                    job_id = %job.id,
+                                    stage = %stage.id,
+                                    elapsed_secs = advisory.elapsed_secs,
+                                    upper_bound_secs = advisory.upper_bound_secs,
+                                    timeout_seconds = advisory.timeout_seconds,
+                                    advisory_only = advisory.advisory_only,
+                                    "{}",
+                                    advisory.message
+                                );
+                                self.job_store.append_job_log(
+                                    &job.id,
+                                    &format!(
+                                        "[controller] advisory=runtime_anomaly stage={} elapsed_secs={} upper_bound_secs={:.1} timeout_seconds={} advisory_only=true\n",
+                                        advisory.stage_id,
+                                        advisory.elapsed_secs,
+                                        advisory.upper_bound_secs,
+                                        advisory.timeout_seconds
+                                    ),
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -776,6 +843,7 @@ impl DAGScheduler {
             let mut any_failed = false;
             let mut failure_error = String::new();
             let mut skipped_any_stage_this_pass = false;
+            let mut ready_stage_ids: Vec<String> = Vec::new();
 
             for stage in &job_record.stages {
                 match &stage.status {
@@ -805,121 +873,8 @@ impl DAGScheduler {
                                     )
                             })
                         });
-
                         if deps_satisfied {
-                            let Some(stage_cfg) = stages_by_id.get(&stage.id) else {
-                                let err_msg = format!(
-                                    "Stage '{}' missing from resolved workflow configuration",
-                                    stage.id
-                                );
-                                warn!(job_id = %job.id, stage = %stage.id, "{}", err_msg);
-                                self.job_store
-                                    .update_stage_status(
-                                        &job.id,
-                                        &stage.id,
-                                        StageStatus::Failed {
-                                            error: err_msg.clone(),
-                                        },
-                                    )
-                                    .await;
-                                any_failed = true;
-                                failure_error = err_msg;
-                                continue;
-                            };
-                            let required_tags = workflow.effective_stage_tags(stage_cfg);
-                            if self
-                                .try_skip_unavailable_stage(&job, stage_cfg, &required_tags)
-                                .await
-                            {
-                                skipped_any_stage_this_pass = true;
-                                continue;
-                            }
-                            // Attempt to lease a slot (respecting node capacity, per-stage limits, and exclusive stage locks)
-                            if let Some((node_id, cmd_tx)) = self
-                                .cluster
-                                .lease_slot_with_limit(
-                                    &job.id,
-                                    &stage.id,
-                                    &required_tags,
-                                    stage_cfg.toolchain.as_deref(),
-                                    stage_cfg.exclusive,
-                                    Some(stage_cfg.max_concurrent_per_node),
-                                )
-                                .await
-                            {
-                                info!(
-                                    job_id = %job.id,
-                                    stage = %stage.id,
-                                    node = %node_id,
-                                    "Dispatched stage to cluster worker"
-                                );
-
-                                leased_slots.insert(stage.id.clone(), node_id.clone());
-
-                                self.job_store
-                                    .update_stage_status(
-                                        &job.id,
-                                        &stage.id,
-                                        StageStatus::Assigned {
-                                            node_id: node_id.clone(),
-                                            started_at: Utc::now(),
-                                        },
-                                    )
-                                    .await;
-
-                                let task = match build_v3_stage_dispatch_task(
-                                    &job.id,
-                                    &job.repo_name,
-                                    &job.clone_url,
-                                    &job.commit_sha,
-                                    stage_cfg,
-                                    &workflow,
-                                    self.config.job_timeout_seconds,
-                                ) {
-                                    Ok(t) => t,
-                                    Err(e) => {
-                                        warn!(
-                                            job_id = %job.id,
-                                            stage = %stage.id,
-                                            error = %e,
-                                            "Failed to build stage dispatch task"
-                                        );
-                                        leased_slots.remove(&stage.id);
-                                        self.cluster
-                                            .release_stage_slot(&node_id, &job.id, &stage.id)
-                                            .await;
-                                        self.job_store
-                                            .update_stage_status(
-                                                &job.id,
-                                                &stage.id,
-                                                StageStatus::Failed {
-                                                    error: e.to_string(),
-                                                },
-                                            )
-                                            .await;
-                                        any_failed = true;
-                                        failure_error = e.to_string();
-                                        continue;
-                                    }
-                                };
-
-                                if cmd_tx.send(WorkerCommand::Dispatch(task)).await.is_err() {
-                                    warn!(
-                                        job_id = %job.id,
-                                        stage = %stage.id,
-                                        node = %node_id,
-                                        "Worker command channel closed during stage dispatch; releasing slot and returning stage to Pending"
-                                    );
-                                    leased_slots.remove(&stage.id);
-                                    self.cluster
-                                        .release_stage_slot(&node_id, &job.id, &stage.id)
-                                        .await;
-                                    let _ = self
-                                        .job_store
-                                        .recover_stage_if_active(&job.id, &stage.id)
-                                        .await;
-                                }
-                            }
+                            ready_stage_ids.push(stage.id.clone());
                         }
                     }
                     StageStatus::Assigned { .. } | StageStatus::Running { .. } => {
@@ -927,6 +882,187 @@ impl DAGScheduler {
                     }
                     StageStatus::Skipped { .. } => {
                         leased_slots.remove(&stage.id);
+                    }
+                }
+            }
+
+            if !ready_stage_ids.is_empty() {
+                let worker_candidates = self.cluster.list_worker_slot_candidates().await;
+                let now_wait = Utc::now();
+                let wait_secs = (now_wait - job_record.job.queued_at).num_seconds().max(0) as u64;
+                let dag_nodes: Vec<crate::dag_priority::DagStageNode> = job_record
+                    .stages
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, s)| {
+                        let eta = self.job_store.predict_stage_eta(
+                            &job.repo_name,
+                            &s.id,
+                            "unknown",
+                            "generic",
+                        );
+                        let preferred_arch = s.tags.iter().find_map(|t| {
+                            let lower = t.to_ascii_lowercase();
+                            matches!(lower.as_str(), "riscv64" | "x86_64" | "aarch64")
+                                .then_some(lower)
+                        });
+                        let preferred_cluster =
+                            if s.tags.iter().any(|t| t.eq_ignore_ascii_case("a100")) {
+                                Some(crate::dag_priority::CpuCluster::A100)
+                            } else if s.tags.iter().any(|t| t.eq_ignore_ascii_case("x100")) {
+                                Some(crate::dag_priority::CpuCluster::X100)
+                            } else {
+                                None
+                            };
+                        crate::dag_priority::DagStageNode {
+                            stage_id: s.id.clone(),
+                            fifo_index: u32::try_from(idx).unwrap_or(u32::MAX),
+                            tags: s.tags.clone(),
+                            toolchain: s.toolchain.clone(),
+                            depends_on: s.depends_on.clone(),
+                            estimated_duration_secs: eta.point_estimate_secs,
+                            wait_secs,
+                            exclusive: s.exclusive,
+                            tag_priority: crate::dag_priority::compute_default_tag_priority(
+                                &s.tags,
+                                s.exclusive,
+                            ),
+                            preferred_arch,
+                            preferred_cluster,
+                            affinity_mask: None,
+                        }
+                    })
+                    .collect();
+
+                let plan = crate::dag_priority::rank_ready_stages(
+                    &dag_nodes,
+                    &ready_stage_ids,
+                    &worker_candidates,
+                    None,
+                    &dag_policy,
+                );
+                if let Some(ref warning_msg) = plan.telemetry_warning {
+                    warn!(job_id = %job.id, "{}", warning_msg);
+                }
+
+                for scheduled in plan.ordered_stages {
+                    let Some(stage_cfg) = stages_by_id.get(&scheduled.stage_id) else {
+                        let err_msg = format!(
+                            "Stage '{}' missing from resolved workflow configuration",
+                            scheduled.stage_id
+                        );
+                        warn!(job_id = %job.id, stage = %scheduled.stage_id, "{}", err_msg);
+                        self.job_store
+                            .update_stage_status(
+                                &job.id,
+                                &scheduled.stage_id,
+                                StageStatus::Failed {
+                                    error: err_msg.clone(),
+                                },
+                            )
+                            .await;
+                        any_failed = true;
+                        failure_error = err_msg;
+                        continue;
+                    };
+                    let required_tags = workflow.effective_stage_tags(stage_cfg);
+                    if self
+                        .try_skip_unavailable_stage(&job, stage_cfg, &required_tags)
+                        .await
+                    {
+                        skipped_any_stage_this_pass = true;
+                        continue;
+                    }
+                    // Strictly preserve single-slot stage execution (max_slots = 1) per node (#303-#305).
+                    let enforced_limit = stage_cfg
+                        .max_concurrent_per_node
+                        .min(crate::dag_priority::ENFORCED_MAX_SLOTS_PER_NODE);
+                    if let Some((node_id, cmd_tx)) = self
+                        .cluster
+                        .lease_slot_with_limit(
+                            &job.id,
+                            &scheduled.stage_id,
+                            &required_tags,
+                            stage_cfg.toolchain.as_deref(),
+                            stage_cfg.exclusive,
+                            Some(enforced_limit),
+                        )
+                        .await
+                    {
+                        info!(
+                            job_id = %job.id,
+                            stage = %scheduled.stage_id,
+                            node = %node_id,
+                            priority_score = scheduled.priority_score,
+                            mode = ?scheduled.mode,
+                            "Dispatched stage to cluster worker"
+                        );
+
+                        leased_slots.insert(scheduled.stage_id.clone(), node_id.clone());
+
+                        self.job_store
+                            .update_stage_status(
+                                &job.id,
+                                &scheduled.stage_id,
+                                StageStatus::Assigned {
+                                    node_id: node_id.clone(),
+                                    started_at: Utc::now(),
+                                },
+                            )
+                            .await;
+
+                        let task = match build_v3_stage_dispatch_task(
+                            &job.id,
+                            &job.repo_name,
+                            &job.clone_url,
+                            &job.commit_sha,
+                            stage_cfg,
+                            &workflow,
+                            self.config.job_timeout_seconds,
+                        ) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                warn!(
+                                    job_id = %job.id,
+                                    stage = %scheduled.stage_id,
+                                    error = %e,
+                                    "Failed to build stage dispatch task"
+                                );
+                                leased_slots.remove(&scheduled.stage_id);
+                                self.cluster
+                                    .release_stage_slot(&node_id, &job.id, &scheduled.stage_id)
+                                    .await;
+                                self.job_store
+                                    .update_stage_status(
+                                        &job.id,
+                                        &scheduled.stage_id,
+                                        StageStatus::Failed {
+                                            error: e.to_string(),
+                                        },
+                                    )
+                                    .await;
+                                any_failed = true;
+                                failure_error = e.to_string();
+                                continue;
+                            }
+                        };
+
+                        if cmd_tx.send(WorkerCommand::Dispatch(task)).await.is_err() {
+                            warn!(
+                                job_id = %job.id,
+                                stage = %scheduled.stage_id,
+                                node = %node_id,
+                                "Worker command channel closed during stage dispatch; releasing slot and returning stage to Pending"
+                            );
+                            leased_slots.remove(&scheduled.stage_id);
+                            self.cluster
+                                .release_stage_slot(&node_id, &job.id, &scheduled.stage_id)
+                                .await;
+                            let _ = self
+                                .job_store
+                                .recover_stage_if_active(&job.id, &scheduled.stage_id)
+                                .await;
+                        }
                     }
                 }
             }

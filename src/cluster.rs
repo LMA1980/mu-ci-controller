@@ -818,6 +818,74 @@ impl ClusterRegistry {
             .collect()
     }
 
+    /// Returns worker slot candidates suitable for combinatorial DAG priority scoring (#303-#306).
+    pub async fn list_worker_slot_candidates(
+        &self,
+    ) -> Vec<crate::dag_priority::WorkerSlotCandidate> {
+        let workers = self.workers.read().await;
+        let now = Utc::now();
+        workers
+            .values()
+            .map(|w| {
+                let cluster = crate::dag_priority::CpuCluster::infer(
+                    &w.registration.arch,
+                    &w.registration.tags,
+                );
+                let telemetry_age_secs = (now - w.last_heartbeat).num_seconds().max(0) as u64;
+                let affinity_mask = match cluster {
+                    crate::dag_priority::CpuCluster::X100 => Some(0x00FF),
+                    crate::dag_priority::CpuCluster::A100 => Some(0xFF00),
+                    crate::dag_priority::CpuCluster::Generic => None,
+                };
+                crate::dag_priority::WorkerSlotCandidate {
+                    node_id: w.registration.node_id.clone(),
+                    arch: w.registration.arch.clone(),
+                    cpu_cluster: cluster,
+                    tags: w.registration.tags.clone(),
+                    toolchains: w.registration.toolchains.clone(),
+                    max_slots: w.registration.max_slots,
+                    active_slots: u32::try_from(w.leased_stages.len()).unwrap_or(u32::MAX),
+                    exclusive_locked: w.exclusive_lease.is_some(),
+                    ram_total_mb: w.registration.ram_total_mb,
+                    cpu_load_pct: w.cpu_load_pct,
+                    telemetry_age_secs,
+                    affinity_mask,
+                }
+            })
+            .collect()
+    }
+
+    /// Returns `(arch, cpu_cluster)` for a registered worker node, if present.
+    pub async fn node_arch_and_cluster(
+        &self,
+        node_id: &str,
+    ) -> Option<(String, crate::dag_priority::CpuCluster)> {
+        let workers = self.workers.read().await;
+        workers.get(node_id).map(|w| {
+            let cluster =
+                crate::dag_priority::CpuCluster::infer(&w.registration.arch, &w.registration.tags);
+            (w.registration.arch.clone(), cluster)
+        })
+    }
+
+    /// Returns a snapshot map of `node_id -> (arch, cpu_cluster)` for conformal ETA lookups.
+    pub async fn node_arch_cluster_map(&self) -> HashMap<String, (String, String)> {
+        let workers = self.workers.read().await;
+        workers
+            .iter()
+            .map(|(nid, w)| {
+                let cluster = crate::dag_priority::CpuCluster::infer(
+                    &w.registration.arch,
+                    &w.registration.tags,
+                );
+                (
+                    nid.clone(),
+                    (w.registration.arch.clone(), cluster.as_str().to_string()),
+                )
+            })
+            .collect()
+    }
+
     /// Evaluates the canonical Rust semver and drift across all currently live workers (#185).
     pub async fn toolchain_snapshot(&self) -> ClusterToolchainSnapshot {
         let workers = self.workers.read().await;
