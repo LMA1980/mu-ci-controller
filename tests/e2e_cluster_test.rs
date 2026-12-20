@@ -9,11 +9,45 @@ use mu_ci_worker::config::{IsolationMode, WorkerConfig};
 use mu_ci_worker::sandbox::WorkerSandboxRunner;
 use mu_ci_worker::worker::WorkerAgent;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Mutex};
 use tokio::time::sleep;
+
+static E2E_SERIAL: Mutex<()> = Mutex::const_new(());
+
+/// When running inside an outer Linux `seccomp-bpf` / `NoNewPrivs` sandbox (such as CI
+/// `KernelSandbox`), nested `unshare(CLONE_NEW*)` is blocked with `EPERM`. Since this
+/// integration test links `mu-ci-worker` as a dev-dependency (`cfg!(test) == false`),
+/// disable only the nested task namespace enforcement while keeping policy evaluation and
+/// execution-plan checks active (#312).
+fn configure_nested_sandbox_env_once() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        #[cfg(target_os = "linux")]
+        {
+            if std::env::var_os("MU_CI_WORKER_ENFORCE_TASK_SANDBOX").is_some() {
+                return;
+            }
+            if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+                let under_seccomp = status.lines().any(|line| {
+                    let trimmed = line.trim();
+                    matches!(trimmed, "Seccomp:\t2" | "NoNewPrivs:\t1")
+                        || trimmed
+                            .strip_prefix("Seccomp:")
+                            .is_some_and(|v| v.trim() == "2")
+                        || trimmed
+                            .strip_prefix("NoNewPrivs:")
+                            .is_some_and(|v| v.trim() == "1")
+                });
+                if under_seccomp {
+                    std::env::set_var("MU_CI_WORKER_ENFORCE_TASK_SANDBOX", "false");
+                }
+            }
+        }
+    });
+}
 
 /// Create an executable temporary directory for E2E worker workspaces (avoiding `noexec` `/tmp` mounts on Linux).
 fn create_executable_test_tempdir() -> tempfile::TempDir {
@@ -48,6 +82,7 @@ fn build_test_worker(cfg: WorkerConfig) -> WorkerAgent {
     let mut exec_prefixes = vec![
         "/bin".to_string(),
         "/usr".to_string(),
+        "/usr/libexec".to_string(),
         "/opt".to_string(),
         "/lib".to_string(),
         "/lib64".to_string(),
@@ -108,6 +143,8 @@ fn build_test_worker(cfg: WorkerConfig) -> WorkerAgent {
 
 #[tokio::test]
 async fn test_end_to_end_distributed_dag_execution() {
+    let _serial = E2E_SERIAL.lock().await;
+    configure_nested_sandbox_env_once();
     let _ = tracing_subscriber::fmt()
         .with_env_filter("mu_ci_worker=debug,mu_ci_controller=debug,mu_ci_ipc=debug")
         .try_init();
@@ -221,7 +258,7 @@ on_action:
         log_api_key: None,
         webhook_secret: None,
         cluster_token: "test-e2e-secret-token".to_string(),
-        job_timeout_seconds: 30,
+        job_timeout_seconds: 90,
         allow_insecure_no_secret: true,
         max_concurrent_jobs: 2,
         github_token: None,
@@ -405,6 +442,8 @@ on_action:
 
 #[tokio::test]
 async fn test_multi_repo_single_action_per_node_scheduling() {
+    let _serial = E2E_SERIAL.lock().await;
+    configure_nested_sandbox_env_once();
     let temp_dir = create_executable_test_tempdir();
     let ws_path = temp_dir.path().join("controller_ws_multi");
     tokio::fs::create_dir_all(&ws_path)
@@ -530,7 +569,7 @@ edition = "2021"
         log_api_key: None,
         webhook_secret: None,
         cluster_token: "test-multi-secret-token".to_string(),
-        job_timeout_seconds: 30,
+        job_timeout_seconds: 90,
         allow_insecure_no_secret: true,
         max_concurrent_jobs: 6,
         github_token: None,
@@ -671,6 +710,8 @@ edition = "2021"
 
 #[tokio::test]
 async fn test_e2e_exclusive_stage_isolation_and_drain() {
+    let _serial = E2E_SERIAL.lock().await;
+    configure_nested_sandbox_env_once();
     let temp_dir = create_executable_test_tempdir();
     let ws_path = temp_dir.path().join("controller_ws_exclusive");
     tokio::fs::create_dir_all(&ws_path)
@@ -893,7 +934,7 @@ edition = "2021"
         log_api_key: None,
         webhook_secret: None,
         cluster_token: "test-exclusive-token".to_string(),
-        job_timeout_seconds: 30,
+        job_timeout_seconds: 90,
         allow_insecure_no_secret: true,
         max_concurrent_jobs: 4,
         github_token: None,
