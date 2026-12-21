@@ -16,7 +16,7 @@ use rcgen::{
 };
 use reqwest::Client;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -211,18 +211,94 @@ fn assert_cluster_node_schema(node: &serde_json::Value) {
     );
 }
 
+const HEALTH_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+
+fn walk_error_chain<F>(err: &(dyn std::error::Error + 'static), pred: &mut F) -> bool
+where
+    F: FnMut(&(dyn std::error::Error + 'static)) -> bool,
+{
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = current {
+        if pred(e) {
+            return true;
+        }
+        // `std::io::Error::source()` skips `get_ref()`, so descend explicitly to catch
+        // wrapped `rustls::Error` or inner `std::io::Error` values from hyper-rustls/tokio-rustls.
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
+            if let Some(inner) = io_err.get_ref() {
+                if walk_error_chain(inner, pred) {
+                    return true;
+                }
+            }
+        }
+        current = e.source();
+    }
+    false
+}
+
+fn has_rustls_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    walk_error_chain(err, &mut |e| e.is::<rustls::Error>())
+}
+
+fn has_transient_connection_reset(err: &(dyn std::error::Error + 'static)) -> bool {
+    walk_error_chain(err, &mut |e| {
+        e.downcast_ref::<std::io::Error>().is_some_and(|io_err| {
+            matches!(
+                io_err.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+            )
+        })
+    })
+}
+
+fn is_retryable_startup_error(err: &reqwest::Error) -> bool {
+    if has_rustls_error(err) || err.is_timeout() {
+        return false;
+    }
+    err.is_connect() || has_transient_connection_reset(err)
+}
+
+async fn send_health_with_startup_retry(
+    client: &Client,
+    health_url: &str,
+    timeout: Duration,
+) -> Result<reqwest::Response, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match client.get(health_url).send().await {
+            Ok(resp) => return Ok(resp),
+            Err(err) => {
+                if !is_retryable_startup_error(&err) {
+                    return Err(format!(
+                        "GET {health_url} failed with non-retryable error: {err:?}"
+                    ));
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(format!(
+                        "GET {health_url} failed after {timeout:?} startup retry window: {err:?}"
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                tokio::time::sleep(remaining.min(HEALTH_RETRY_INTERVAL)).await;
+            }
+        }
+    }
+}
+
 async fn run_controller_readonly_checks(
     client: &Client,
     base_url: &str,
     bearer_token: Option<&str>,
     expect_ephemeral_node: bool,
+    timeout: Duration,
 ) {
     let base = base_url.trim_end_matches('/');
 
-    // 1. /health (200 OK, status == "ok")
-    let health_resp = client
-        .get(format!("{base}/health"))
-        .send()
+    // 1. /health (200 OK, status == "ok"), retrying transient startup connect/reset errors
+    let health_resp = send_health_with_startup_retry(client, &format!("{base}/health"), timeout)
         .await
         .expect("GET /health request must succeed");
     assert_eq!(health_resp.status(), 200);
@@ -332,8 +408,14 @@ async fn smoke_mu_ci_controller_endpoints_and_auth() {
     let client = build_http_client(&cfg).expect("HTTP client initialization must succeed");
 
     if let Some(ref target_url) = cfg.target_url {
-        run_controller_readonly_checks(&client, target_url, cfg.bearer_token.as_deref(), false)
-            .await;
+        run_controller_readonly_checks(
+            &client,
+            target_url,
+            cfg.bearer_token.as_deref(),
+            false,
+            cfg.timeout,
+        )
+        .await;
         return;
     }
 
@@ -405,6 +487,7 @@ async fn smoke_mu_ci_controller_endpoints_and_auth() {
         &format!("http://{addr}"),
         Some(&readonly_token),
         true,
+        cfg.timeout,
     )
     .await;
 
@@ -550,4 +633,153 @@ async fn smoke_mu_ci_controller_mtls_client_and_fail_closed_files() {
     let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(body["status"], "ok");
     let _ = srv_task.await;
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn smoke_mu_ci_controller_health_startup_retry_and_fail_fast() {
+    // 1. Delayed local TCP bind succeeds after at least one 250ms retry
+    let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let delayed_addr = reserved.local_addr().unwrap();
+    drop(reserved);
+
+    let delayed_srv = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let listener = TcpListener::bind(delayed_addr).await.unwrap();
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = tcp.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+        }
+        let body = r#"{"status":"ok"}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        tcp.write_all(resp.as_bytes()).await.unwrap();
+        tcp.flush().await.unwrap();
+        tcp.shutdown().await.unwrap();
+    });
+
+    let http_client = Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let resp = send_health_with_startup_retry(
+        &http_client,
+        &format!("http://{delayed_addr}/health"),
+        Duration::from_secs(2),
+    )
+    .await
+    .expect("delayed bind must succeed within startup retry window");
+    assert_eq!(resp.status(), 200);
+    let _ = delayed_srv.await;
+
+    // 2. Non-200 HTTP response returns immediately without retrying
+    let non_200_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let non_200_addr = non_200_listener.local_addr().unwrap();
+    let non_200_srv = tokio::spawn(async move {
+        let (mut tcp, _) = non_200_listener.accept().await.unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = tcp.read(&mut buf).await;
+        let resp =
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        tcp.write_all(resp.as_bytes()).await.unwrap();
+        tcp.flush().await.unwrap();
+        tcp.shutdown().await.unwrap();
+    });
+    let non_200_start = Instant::now();
+    let non_200_resp = send_health_with_startup_retry(
+        &http_client,
+        &format!("http://{non_200_addr}/health"),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("non-200 HTTP response must return immediately");
+    assert_eq!(non_200_resp.status(), 503);
+    assert!(
+        non_200_start.elapsed() < Duration::from_secs(1),
+        "non-200 response must not retry"
+    );
+    let _ = non_200_srv.await;
+
+    // 3. TLS certificate verification failure must fail fast (no retry)
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let tmp = tempdir().unwrap();
+
+    let make_ca = |cn: &str| {
+        let mut ca_params = CertificateParams::default();
+        let mut ca_dn = DistinguishedName::new();
+        ca_dn.push(DnType::CommonName, cn);
+        ca_params.distinguished_name = ca_dn;
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        CertifiedIssuer::self_signed(ca_params, ca_key).unwrap()
+    };
+
+    let server_ca = make_ca("Untrusted Server CA");
+    let client_ca = make_ca("Client Trusted CA");
+
+    let mut srv_params =
+        CertificateParams::new(vec!["127.0.0.1".to_string(), "localhost".to_string()]).unwrap();
+    srv_params.is_ca = IsCa::NoCa;
+    srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let srv_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let srv_cert = srv_params.signed_by(&srv_key, &server_ca).unwrap();
+
+    let client_ca_path = tmp.path().join("client-ca.crt");
+    let srv_cert_path = tmp.path().join("srv.crt");
+    let srv_key_path = tmp.path().join("srv.key");
+    std::fs::write(&client_ca_path, client_ca.pem()).unwrap();
+    std::fs::write(&srv_cert_path, srv_cert.pem()).unwrap();
+    std::fs::write(&srv_key_path, srv_key.serialize_pem()).unwrap();
+
+    let server_tls = build_mtls_server_config(
+        load_certs(&srv_cert_path).unwrap(),
+        load_private_key(&srv_key_path).unwrap(),
+        load_root_cert_store(&client_ca_path).unwrap(),
+    )
+    .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(server_tls));
+    let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls_addr = tls_listener.local_addr().unwrap();
+    let tls_srv = tokio::spawn(async move {
+        if let Ok((tcp, _)) = tls_listener.accept().await {
+            let _ = acceptor.accept(tcp).await;
+        }
+    });
+
+    let bad_ca_cfg = load_smoke_config_with(|k| match k {
+        "MU_SMOKE_TLS_CA_FILE" => Some(client_ca_path.to_string_lossy().into_owned()),
+        _ => None,
+    })
+    .unwrap();
+    let tls_client = build_http_client(&bad_ca_cfg).unwrap();
+    let tls_start = Instant::now();
+    let tls_err = send_health_with_startup_retry(
+        &tls_client,
+        &format!("https://{tls_addr}/health"),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        tls_start.elapsed() < Duration::from_secs(1),
+        "TLS certificate error must fail fast without waiting for retry window; err={tls_err}"
+    );
+    assert!(
+        tls_err.contains("non-retryable"),
+        "expected non-retryable TLS error, got: {tls_err}"
+    );
+    let _ = tls_srv.await;
 }
