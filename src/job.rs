@@ -226,6 +226,7 @@ pub struct JobStore {
     in_flight_jobs: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     disk_io_unhealthy: Arc<std::sync::atomic::AtomicBool>,
     auth_invalidation_tx: tokio::sync::broadcast::Sender<mu_auth::SessionInvalidationEvent>,
+    conformal_calibrator: Arc<std::sync::RwLock<crate::conformal::ConformalDurationCalibrator>>,
 }
 
 impl JobStore {
@@ -507,6 +508,68 @@ impl JobStore {
             in_flight_jobs: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             disk_io_unhealthy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             auth_invalidation_tx,
+            conformal_calibrator: Arc::new(std::sync::RwLock::new(
+                crate::conformal::ConformalDurationCalibrator::default(),
+            )),
+        }
+    }
+
+    /// Records a completed stage duration observation into the stratified Split Conformal
+    /// duration calibrator (#309).
+    pub fn record_stage_duration_observation(
+        &self,
+        repo: &str,
+        stage_id: &str,
+        arch: &str,
+        cpu_cluster: &str,
+        duration_secs: f64,
+    ) -> bool {
+        let key = crate::conformal::StageStratificationKey::new(repo, stage_id, arch, cpu_cluster);
+        let mut guard = self
+            .conformal_calibrator
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.record_observation(&key, duration_secs)
+    }
+
+    /// Predicts a calibrated `(1 - alpha)` conformal ETA interval for a stage cohort (#309).
+    #[must_use]
+    pub fn predict_stage_eta(
+        &self,
+        repo: &str,
+        stage_id: &str,
+        arch: &str,
+        cpu_cluster: &str,
+    ) -> crate::conformal::ConformalEtaInterval {
+        let key = crate::conformal::StageStratificationKey::new(repo, stage_id, arch, cpu_cluster);
+        let guard = self
+            .conformal_calibrator
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.predict(&key)
+    }
+
+    /// Returns a snapshot of the active conformal calibrator configuration.
+    #[must_use]
+    pub fn conformal_config(&self) -> crate::conformal::ConformalConfig {
+        let guard = self
+            .conformal_calibrator
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.config()
+    }
+
+    /// Seeds batch historical duration observations into the conformal calibrator.
+    pub fn seed_conformal_observations(
+        &self,
+        observations: &[(crate::conformal::StageStratificationKey, f64)],
+    ) {
+        let mut guard = self
+            .conformal_calibrator
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        for (key, dur) in observations {
+            let _ = guard.record_observation(key, *dur);
         }
     }
 

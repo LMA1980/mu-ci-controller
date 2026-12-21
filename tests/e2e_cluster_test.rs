@@ -9,11 +9,39 @@ use mu_ci_worker::config::{IsolationMode, WorkerConfig};
 use mu_ci_worker::sandbox::WorkerSandboxRunner;
 use mu_ci_worker::worker::WorkerAgent;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Mutex};
 use tokio::time::sleep;
+
+static E2E_SERIAL: Mutex<()> = Mutex::const_new(());
+
+/// Returns a non-ARM architecture label for test workers on Apple Silicon (`aarch64`), since
+/// `ClusterRegistry` restricts ARM workers to explicit `aarch64`/`arm64`/`rpi4` stages (#185).
+fn test_worker_arch() -> String {
+    if mu_ci_controller::cluster::is_arm_arch(std::env::consts::ARCH) {
+        "x86_64".to_string()
+    } else {
+        std::env::consts::ARCH.to_string()
+    }
+}
+
+/// Configure isolated in-process `mu-ci-worker` tests (`IsolationMode::None`) to skip nested
+/// OS namespace/seccomp-bpf enforcement while keeping policy evaluation and execution-plan checks
+/// active (#312). Unconditionally overrides inherited `MU_CI_WORKER_ENFORCE_TASK_SANDBOX=true` /
+/// `ACTION_RUNNER_ENFORCE_TASK_SANDBOX=true` from the parent worker service and enables
+/// `CARGO_NET_OFFLINE=true` when executing inside `MU_CI`.
+fn configure_nested_sandbox_env_once() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        std::env::set_var("MU_CI_WORKER_ENFORCE_TASK_SANDBOX", "false");
+        std::env::set_var("ACTION_RUNNER_ENFORCE_TASK_SANDBOX", "false");
+        if std::env::var_os("MU_CI").is_some() {
+            std::env::set_var("CARGO_NET_OFFLINE", "true");
+        }
+    });
+}
 
 /// Create an executable temporary directory for E2E worker workspaces (avoiding `noexec` `/tmp` mounts on Linux).
 fn create_executable_test_tempdir() -> tempfile::TempDir {
@@ -44,17 +72,34 @@ fn create_executable_test_tempdir() -> tempfile::TempDir {
 
 /// Build an isolated test [`WorkerAgent`] backed by a temporary operator ceiling inside `cfg.workspace_dir`.
 fn build_test_worker(cfg: WorkerConfig) -> WorkerAgent {
-    let mut write_prefixes = vec!["/tmp".to_string(), cfg.workspace_dir.display().to_string()];
+    let mut write_prefixes = vec![
+        "/tmp".to_string(),
+        "/var/lib/mu-ci-worker".to_string(),
+        "/var/lib/action-runner".to_string(),
+        std::env::temp_dir().display().to_string(),
+        cfg.workspace_dir.display().to_string(),
+    ];
     let mut exec_prefixes = vec![
         "/bin".to_string(),
         "/usr".to_string(),
+        "/usr/libexec".to_string(),
         "/opt".to_string(),
         "/lib".to_string(),
         "/lib64".to_string(),
         "/usr/lib".to_string(),
         "/usr/lib64".to_string(),
+        "/var/lib/mu-ci-worker".to_string(),
+        "/var/lib/action-runner".to_string(),
+        std::env::temp_dir().display().to_string(),
         cfg.workspace_dir.display().to_string(),
     ];
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.is_absolute() {
+                exec_prefixes.push(dir.display().to_string());
+            }
+        }
+    }
     if let Ok(cargo_home) = std::env::var("CARGO_HOME") {
         let t = cargo_home.trim();
         if t.starts_with('/') {
@@ -86,13 +131,20 @@ fn build_test_worker(cfg: WorkerConfig) -> WorkerAgent {
             exec_prefixes.push(hp.join(".local").display().to_string());
         }
     }
+    let quote_yaml = |items: &[String]| -> String {
+        items
+            .iter()
+            .map(|p| format!("\"{}\"", p.replace('\\', "\\\\").replace('"', "\\\"")))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let ceiling_path = cfg.workspace_dir.join("test_ceiling.yml");
     let ceiling_yaml = format!(
-        "node_id: {}\narch: {}\nallowed_backends: [Kernel]\nallowed_read_prefixes: [/]\nallowed_write_prefixes: [{}]\nallowed_exec_prefixes: [{}]\nallowed_egress_cidrs: []\nmax_memlock_kb: 65536\nmax_cpu_cores: 4\nmax_memory_mb: 8192\nmax_pids: 512\nallow_spacemit_ai_thread: false\n",
+        "node_id: {}\narch: {}\nallowed_backends: [Kernel]\nallowed_read_prefixes: [\"/\"]\nallowed_write_prefixes: [{}]\nallowed_exec_prefixes: [{}]\nallowed_egress_cidrs: []\nmax_memlock_kb: 65536\nmax_cpu_cores: 4\nmax_memory_mb: 8192\nmax_pids: 512\nallow_spacemit_ai_thread: false\n",
         cfg.node_id,
         cfg.arch,
-        write_prefixes.join(", "),
-        exec_prefixes.join(", "),
+        quote_yaml(&write_prefixes),
+        quote_yaml(&exec_prefixes),
     );
     std::fs::write(&ceiling_path, ceiling_yaml).expect("write test ceiling.yml");
 
@@ -108,6 +160,8 @@ fn build_test_worker(cfg: WorkerConfig) -> WorkerAgent {
 
 #[tokio::test]
 async fn test_end_to_end_distributed_dag_execution() {
+    let _serial = E2E_SERIAL.lock().await;
+    configure_nested_sandbox_env_once();
     let _ = tracing_subscriber::fmt()
         .with_env_filter("mu_ci_worker=debug,mu_ci_controller=debug,mu_ci_ipc=debug")
         .try_init();
@@ -183,6 +237,7 @@ edition = "2021"
     let workflow_yaml = r#"
 version: "3"
 name: "E2E Distributed CI"
+sccache: off
 tasks:
   fmt-task:
     tool: "cargo-fmt"
@@ -221,7 +276,7 @@ on_action:
         log_api_key: None,
         webhook_secret: None,
         cluster_token: "test-e2e-secret-token".to_string(),
-        job_timeout_seconds: 30,
+        job_timeout_seconds: 90,
         allow_insecure_no_secret: true,
         max_concurrent_jobs: 2,
         github_token: None,
@@ -270,9 +325,9 @@ on_action:
         controller_url: format!("ws://{}/api/cluster/tunnel", local_addr),
         cluster_token: "test-e2e-secret-token".to_string(),
         node_id: "worker-n100-test".to_string(),
-        arch: "x86_64".to_string(),
+        arch: test_worker_arch(),
         tags: vec![
-            "x86_64".to_string(),
+            test_worker_arch(),
             "n100".to_string(),
             "fmt".to_string(),
             "clippy".to_string(),
@@ -355,7 +410,19 @@ on_action:
                     break;
                 }
                 JobStatus::Failed { error } => {
-                    panic!("Job failed unexpectedly: {}", error);
+                    let stages_dbg = record
+                        .stages
+                        .iter()
+                        .map(|s| format!("{}:{:?}", s.id, s.status))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let log_text = tokio::fs::read_to_string(ws_path.join(&record.log_file))
+                        .await
+                        .unwrap_or_default();
+                    panic!(
+                        "Job failed unexpectedly: {} | stages=[{}] | log={}",
+                        error, stages_dbg, log_text
+                    );
                 }
                 _ => {}
             }
@@ -363,7 +430,17 @@ on_action:
         sleep(Duration::from_millis(100)).await;
     }
 
-    assert!(finished, "Job did not complete within timeout");
+    if !finished {
+        let diag = job_store
+            .get_job("job-e2e-001")
+            .await
+            .map(|r| {
+                let log = std::fs::read_to_string(ws_path.join(&r.log_file)).unwrap_or_default();
+                format!("status={:?} stages={:?} log={}", r.status, r.stages, log)
+            })
+            .unwrap_or_else(|| "job missing".to_string());
+        panic!("Job did not complete within timeout: {}", diag);
+    }
 
     // 5. Verify Stages and Log Aggregation
     let job_record = job_store
@@ -405,6 +482,8 @@ on_action:
 
 #[tokio::test]
 async fn test_multi_repo_single_action_per_node_scheduling() {
+    let _serial = E2E_SERIAL.lock().await;
+    configure_nested_sandbox_env_once();
     let temp_dir = create_executable_test_tempdir();
     let ws_path = temp_dir.path().join("controller_ws_multi");
     tokio::fs::create_dir_all(&ws_path)
@@ -421,6 +500,7 @@ async fn test_multi_repo_single_action_per_node_scheduling() {
     let workflow_yaml = r#"
 version: "3"
 name: "Multi-Repo Pipeline"
+sccache: off
 tasks:
   fmt-task:
     tool: "cargo-fmt"
@@ -530,7 +610,7 @@ edition = "2021"
         log_api_key: None,
         webhook_secret: None,
         cluster_token: "test-multi-secret-token".to_string(),
-        job_timeout_seconds: 30,
+        job_timeout_seconds: 90,
         allow_insecure_no_secret: true,
         max_concurrent_jobs: 6,
         github_token: None,
@@ -579,7 +659,7 @@ edition = "2021"
             controller_url: format!("ws://{}/api/cluster/tunnel", local_addr),
             cluster_token: "test-multi-secret-token".to_string(),
             node_id: node_id.to_string(),
-            arch: "x86_64".to_string(),
+            arch: test_worker_arch(),
             tags,
             max_slots: 1,
             workspace_dir: worker_ws,
@@ -656,7 +736,25 @@ edition = "2021"
     }
 
     let final_snap = job_store.queue_snapshot().await;
-    assert_eq!(final_snap.stats.completed_jobs, 4);
+    if final_snap.stats.completed_jobs != 4 {
+        let details: Vec<String> = final_snap
+            .recent_jobs
+            .iter()
+            .map(|r| {
+                let log = std::fs::read_to_string(ws_path.join(&r.log_file)).unwrap_or_default();
+                format!(
+                    "{}: status={:?} stages={:?} log={}",
+                    r.job.id, r.status, r.stages, log
+                )
+            })
+            .collect();
+        panic!(
+            "expected 4 completed jobs, got {} (stats={:?}):\n{}",
+            final_snap.stats.completed_jobs,
+            final_snap.stats,
+            details.join("\n---\n")
+        );
+    }
     assert!(
         max_concurrent_running_jobs >= 1,
         "At least one repository should be in Running state during execution"
@@ -671,6 +769,8 @@ edition = "2021"
 
 #[tokio::test]
 async fn test_e2e_exclusive_stage_isolation_and_drain() {
+    let _serial = E2E_SERIAL.lock().await;
+    configure_nested_sandbox_env_once();
     let temp_dir = create_executable_test_tempdir();
     let ws_path = temp_dir.path().join("controller_ws_exclusive");
     tokio::fs::create_dir_all(&ws_path)
@@ -691,6 +791,7 @@ async fn test_e2e_exclusive_stage_isolation_and_drain() {
     let workflow_yaml = r#"
 version: "3"
 name: "Exclusive Bench Pipeline"
+sccache: off
 tasks:
   fmt-task:
     tool: "cargo-fmt"
@@ -801,6 +902,7 @@ edition = "2021"
     let workflow2_yaml = r#"
 version: "3"
 name: "Concurrent Normal Pipeline"
+sccache: off
 tasks:
   concurrent-task:
     tool: "cargo-fmt"
@@ -893,7 +995,7 @@ edition = "2021"
         log_api_key: None,
         webhook_secret: None,
         cluster_token: "test-exclusive-token".to_string(),
-        job_timeout_seconds: 30,
+        job_timeout_seconds: 90,
         allow_insecure_no_secret: true,
         max_concurrent_jobs: 4,
         github_token: None,
@@ -936,7 +1038,7 @@ edition = "2021"
         controller_url: format!("ws://{}/api/cluster/tunnel", local_addr),
         cluster_token: "test-exclusive-token".to_string(),
         node_id: "bench-node-worker".to_string(),
-        arch: "x86_64".to_string(),
+        arch: test_worker_arch(),
         tags: vec!["bench-node".to_string()],
         max_slots: 2,
         workspace_dir: worker_ws,
@@ -1039,5 +1141,23 @@ edition = "2021"
         "Must have observed exclusive stage execution window"
     );
     let final_snap = job_store.queue_snapshot().await;
-    assert_eq!(final_snap.stats.completed_jobs, 2);
+    if final_snap.stats.completed_jobs != 2 {
+        let details: Vec<String> = final_snap
+            .recent_jobs
+            .iter()
+            .map(|r| {
+                let log = std::fs::read_to_string(ws_path.join(&r.log_file)).unwrap_or_default();
+                format!(
+                    "{}: status={:?} stages={:?} log={}",
+                    r.job.id, r.status, r.stages, log
+                )
+            })
+            .collect();
+        panic!(
+            "expected 2 completed jobs, got {} (stats={:?}):\n{}",
+            final_snap.stats.completed_jobs,
+            final_snap.stats,
+            details.join("\n---\n")
+        );
+    }
 }

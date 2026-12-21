@@ -533,6 +533,29 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                                     );
                                     state.job_store.emit_trace_spans(&[span_entry]);
 
+                                    if report.exit_code == 0 {
+                                        if let Some(ref existing) = existing_job {
+                                            let (arch, cluster) = state
+                                                .cluster
+                                                .node_arch_and_cluster(&node_id)
+                                                .await
+                                                .unwrap_or_else(|| {
+                                                    (
+                                                        "unknown".to_string(),
+                                                        crate::dag_priority::CpuCluster::Generic,
+                                                    )
+                                                });
+                                            let _ =
+                                                state.job_store.record_stage_duration_observation(
+                                                    &existing.job.repo_name,
+                                                    &report.stage_id,
+                                                    &arch,
+                                                    cluster.as_str(),
+                                                    report.duration_secs as f64,
+                                                );
+                                        }
+                                    }
+
                                     state
                                         .cluster
                                         .release_stage_slot(

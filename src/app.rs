@@ -586,6 +586,114 @@ fn sanitize_queue_snapshot(snap: &mut crate::job::QueueSnapshot) {
     }
 }
 
+struct JobConformalAnnotation {
+    conformal_eta: Option<crate::conformal::ConformalEtaInterval>,
+    stage_conformal_etas:
+        std::collections::BTreeMap<String, crate::conformal::ConformalEtaInterval>,
+    runtime_anomaly_advisory: bool,
+    runtime_anomaly_events: Vec<crate::conformal::RuntimeAnomalyAdvisory>,
+}
+
+fn compute_job_conformal_annotation(
+    state: &AppState,
+    record: &crate::job::JobRecord,
+    node_meta: &std::collections::HashMap<String, (String, String)>,
+    now: chrono::DateTime<Utc>,
+) -> JobConformalAnnotation {
+    let mut stage_conformal_etas = std::collections::BTreeMap::new();
+    let mut active_stage_etas = Vec::new();
+    let mut runtime_anomaly_events = Vec::new();
+    let timeout_secs = state.config.job_timeout_seconds;
+
+    for stage in &record.stages {
+        let owned_fallback: Option<(String, String)>;
+        let (arch, cluster) = match stage
+            .assigned_node
+            .as_deref()
+            .and_then(|nid| node_meta.get(nid))
+        {
+            Some((a, c)) => (a.as_str(), c.as_str()),
+            None => {
+                let inferred_arch = stage
+                    .tags
+                    .iter()
+                    .find_map(|t| {
+                        let lower = t.to_ascii_lowercase();
+                        matches!(lower.as_str(), "riscv64" | "x86_64" | "aarch64").then_some(lower)
+                    })
+                    .unwrap_or_else(|| "unknown".to_string());
+                let inferred_cluster =
+                    crate::dag_priority::CpuCluster::infer(&inferred_arch, &stage.tags);
+                owned_fallback = Some((inferred_arch, inferred_cluster.as_str().to_string()));
+                let (ref a, ref c) = owned_fallback.as_ref().unwrap();
+                (a.as_str(), c.as_str())
+            }
+        };
+
+        let eta =
+            state
+                .job_store
+                .predict_stage_eta(&record.job.repo_name, &stage.id, arch, cluster);
+        if matches!(
+            stage.status,
+            crate::job::StageStatus::Pending
+                | crate::job::StageStatus::Assigned { .. }
+                | crate::job::StageStatus::Running { .. }
+        ) {
+            active_stage_etas.push(eta.clone());
+        }
+        if let crate::job::StageStatus::Running { started_at, .. } = stage.status {
+            let elapsed_secs = (now - started_at).num_seconds().max(0) as u64;
+            if let Some(adv) = crate::conformal::evaluate_runtime_anomaly_advisory(
+                &stage.id,
+                elapsed_secs,
+                &eta,
+                timeout_secs,
+            ) {
+                runtime_anomaly_events.push(adv);
+            }
+        }
+        stage_conformal_etas.insert(stage.id.clone(), eta);
+    }
+
+    let conformal_eta = crate::conformal::aggregate_job_eta(&active_stage_etas);
+    let runtime_anomaly_advisory = runtime_anomaly_events
+        .iter()
+        .any(|e| e.exceeds_conformal_upper);
+
+    JobConformalAnnotation {
+        conformal_eta,
+        stage_conformal_etas,
+        runtime_anomaly_advisory,
+        runtime_anomaly_events,
+    }
+}
+
+fn apply_conformal_annotation(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    ann: &JobConformalAnnotation,
+) {
+    if let Some(ref eta) = ann.conformal_eta {
+        obj.insert("conformal_eta".to_string(), serde_json::json!(eta));
+    }
+    if !ann.stage_conformal_etas.is_empty() {
+        obj.insert(
+            "stage_conformal_etas".to_string(),
+            serde_json::json!(&ann.stage_conformal_etas),
+        );
+    }
+    obj.insert(
+        "runtime_anomaly_advisory".to_string(),
+        serde_json::json!(ann.runtime_anomaly_advisory),
+    );
+    if !ann.runtime_anomaly_events.is_empty() {
+        obj.insert(
+            "runtime_anomaly_events".to_string(),
+            serde_json::json!(&ann.runtime_anomaly_events),
+        );
+    }
+}
+
 async fn build_filtered_queue_snapshot(
     state: &AppState,
     unredacted: bool,
@@ -667,8 +775,55 @@ pub async fn get_queue(headers: HeaderMap, State(state): State<Arc<AppState>>) -
         return denied;
     }
     let unredacted = has_ci_unredacted_read(&state, &headers, None);
+    let raw_snap = state.job_store.queue_snapshot().await;
+    let node_meta = state.cluster.node_arch_cluster_map().await;
+    let now = Utc::now();
+    let mut annotations: std::collections::HashMap<String, JobConformalAnnotation> =
+        std::collections::HashMap::new();
+    for item in raw_snap
+        .active_jobs
+        .iter()
+        .chain(raw_snap.queued_jobs.iter())
+    {
+        annotations.insert(
+            item.record.job.id.clone(),
+            compute_job_conformal_annotation(&state, &item.record, &node_meta, now),
+        );
+    }
     let snap = build_filtered_queue_snapshot(&state, unredacted).await;
-    json_response(StatusCode::OK, serde_json::to_value(snap).unwrap())
+    let mut val = serde_json::to_value(snap).unwrap();
+    if let Some(active) = val.get_mut("active_job").and_then(|v| v.as_object_mut()) {
+        if let Some(jid) = active
+            .get("record")
+            .and_then(|r| r.get("job"))
+            .and_then(|j| j.get("id"))
+            .and_then(|id| id.as_str())
+        {
+            if let Some(ann) = annotations.get(jid) {
+                apply_conformal_annotation(active, ann);
+            }
+        }
+    }
+    for list_key in ["active_jobs", "queued_jobs"] {
+        if let Some(arr) = val.get_mut(list_key).and_then(|v| v.as_array_mut()) {
+            for item in arr {
+                if let Some(obj) = item.as_object_mut() {
+                    let jid = obj
+                        .get("record")
+                        .and_then(|r| r.get("job"))
+                        .and_then(|j| j.get("id"))
+                        .and_then(|id| id.as_str())
+                        .map(str::to_string);
+                    if let Some(ref id) = jid {
+                        if let Some(ann) = annotations.get(id) {
+                            apply_conformal_annotation(obj, ann);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    json_response(StatusCode::OK, val)
 }
 
 pub(crate) fn is_verified_mtls_peer(state: &AppState, extensions: &axum::http::Extensions) -> bool {
@@ -884,6 +1039,13 @@ pub async fn list_jobs(
         jobs.truncate(limit);
     }
 
+    let node_meta = state.cluster.node_arch_cluster_map().await;
+    let now = Utc::now();
+    let annotations: Vec<JobConformalAnnotation> = jobs
+        .iter()
+        .map(|rec| compute_job_conformal_annotation(&state, rec, &node_meta, now))
+        .collect();
+
     if !unredacted {
         for job in &mut jobs {
             sanitize_job_record(job);
@@ -892,16 +1054,28 @@ pub async fn list_jobs(
 
     let job_ids: Vec<String> = jobs.iter().map(|j| j.job.id.clone()).collect();
     let active_job_id = snap.active_job.as_ref().map(|a| a.record.job.id.clone());
+    let job_values: Vec<serde_json::Value> = jobs
+        .iter()
+        .zip(annotations.iter())
+        .map(|(rec, ann)| {
+            let mut v = serde_json::to_value(rec).unwrap();
+            if let Some(obj) = v.as_object_mut() {
+                apply_conformal_annotation(obj, ann);
+            }
+            v
+        })
+        .collect();
 
+    let total = job_values.len();
     json_response(
         StatusCode::OK,
         serde_json::json!({
             "job_ids": job_ids,
-            "total": jobs.len(),
+            "total": total,
             "queue_depth": snap.queue_depth,
             "active_job_id": active_job_id,
             "stats": snap.stats,
-            "jobs": jobs
+            "jobs": job_values
         }),
     )
 }
@@ -917,6 +1091,9 @@ pub async fn get_job(
     let unredacted = has_ci_unredacted_read(&state, &headers, None);
     match state.job_store.get_job(&job_id).await {
         Some(mut record) => {
+            let node_meta = state.cluster.node_arch_cluster_map().await;
+            let annotation =
+                compute_job_conformal_annotation(&state, &record, &node_meta, Utc::now());
             if !unredacted {
                 sanitize_job_record(&mut record);
             }
@@ -929,6 +1106,7 @@ pub async fn get_job(
                     let elapsed = (Utc::now() - started_at).num_seconds().max(0) as u64;
                     obj.insert("elapsed_secs".to_string(), serde_json::json!(elapsed));
                 }
+                apply_conformal_annotation(obj, &annotation);
             }
             json_response(StatusCode::OK, val)
         }
