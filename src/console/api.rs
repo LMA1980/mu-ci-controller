@@ -581,7 +581,8 @@ pub async fn list_repos(State(state): State<Arc<AppState>>, headers: HeaderMap) 
     let parents = parents_index(&entries, &retired, authed);
     let ttl = state.console.metadata_ttl();
 
-    let mut repos = Vec::new();
+    let mut visible_rows = Vec::new();
+    let mut targets = Vec::new();
     for (key, (owner, repo)) in &known {
         let entry = entries.get(key);
         if entry.map(|e| e.is_stale(ttl)).unwrap_or(true) {
@@ -594,10 +595,15 @@ pub async fn list_repos(State(state): State<Arc<AppState>>, headers: HeaderMap) 
             .map(|e| e.default_branch().to_string())
             .unwrap_or_else(|| "main".to_string());
         let full = format!("{owner}/{repo}");
-        let (active, completed) = state
-            .job_store
-            .find_card_context(&full, Some(&default_branch))
-            .await;
+        targets.push((full.clone(), Some(default_branch.clone())));
+        visible_rows.push((key, owner, repo, entry, default_branch, full));
+    }
+
+    let contexts = state.job_store.find_card_contexts_batch(&targets).await;
+    let mut repos = Vec::with_capacity(visible_rows.len());
+    for ((key, owner, repo, entry, default_branch, full), (active, completed)) in
+        visible_rows.into_iter().zip(contexts)
+    {
         let metrics = completed.as_ref().and_then(|c| c.metrics.as_ref());
         repos.push(RepoListItem {
             owner: owner.clone(),
