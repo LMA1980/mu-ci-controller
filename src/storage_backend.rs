@@ -1407,7 +1407,17 @@ impl MuObserveRemoteStorage {
         &self,
         req: &ControlRpcEnvelope,
     ) -> Result<ControlRpcEnvelope, String> {
-        let timeout_dur = Duration::from_millis(self.config.timeout_ms.max(100));
+        self.send_rpc_async_with_timeout(req, self.config.timeout_ms)
+            .await
+    }
+
+    /// Sends a single [`ControlRpcEnvelope`] request to `MuObserve` with an explicit timeout override.
+    pub async fn send_rpc_async_with_timeout(
+        &self,
+        req: &ControlRpcEnvelope,
+        timeout_ms: u64,
+    ) -> Result<ControlRpcEnvelope, String> {
+        let timeout_dur = Duration::from_millis(timeout_ms.max(100));
         let seq = self.next_seq();
         let addr = self.config.endpoint_addr.clone();
         let tls_cfg = self.tls_client_config.clone();
@@ -1438,7 +1448,7 @@ impl MuObserveRemoteStorage {
             }
         })
         .await
-        .map_err(|_| format!("MuObserve RPC timed out after {}ms", self.config.timeout_ms))?
+        .map_err(|_| format!("MuObserve RPC timed out after {}ms", timeout_ms))?
     }
 
     /// Executes `send_rpc_async` safely from a synchronous context (even when called inside
@@ -1447,6 +1457,15 @@ impl MuObserveRemoteStorage {
         &self,
         req: &ControlRpcEnvelope,
     ) -> Result<ControlRpcEnvelope, String> {
+        self.send_rpc_blocking_with_timeout(req, self.config.timeout_ms)
+    }
+
+    /// Executes `send_rpc_async_with_timeout` safely from a synchronous context.
+    pub fn send_rpc_blocking_with_timeout(
+        &self,
+        req: &ControlRpcEnvelope,
+        timeout_ms: u64,
+    ) -> Result<ControlRpcEnvelope, String> {
         let this = self.clone();
         let req_clone = req.clone();
         std::thread::spawn(move || {
@@ -1454,7 +1473,7 @@ impl MuObserveRemoteStorage {
                 .enable_all()
                 .build()
                 .map_err(|e| format!("Failed to build RPC runtime: {e}"))?;
-            rt.block_on(this.send_rpc_async(&req_clone))
+            rt.block_on(this.send_rpc_async_with_timeout(&req_clone, timeout_ms))
         })
         .join()
         .map_err(|_| "MuObserve RPC worker thread panicked".to_string())?
@@ -1960,11 +1979,13 @@ impl ControllerStorage for MuObserveRemoteStorage {
     }
 
     fn upsert_records_batch(&self, records: &[JobRecord]) {
+        const MAX_UPSERT_BATCH_RECORDS: usize = 25;
+        const BATCH_UPSERT_RPC_TIMEOUT_MS: u64 = 10_000;
+
         if records.is_empty() {
             return;
         }
 
-        let mut central_records: Vec<CentralJobRecord> = Vec::with_capacity(records.len());
         let mut branch_map: BTreeMap<(String, String), CentralBranchSnapshot> = self
             .load_branch_snapshots(None, None)
             .into_iter()
@@ -1988,61 +2009,91 @@ impl ControllerStorage for MuObserveRemoteStorage {
         // Keep an ordered history per (repo_key, branch_key) for Skipped fallback resolution
         let mut history_by_branch: BTreeMap<(String, String), Vec<CentralJobRecord>> =
             BTreeMap::new();
+        let batch_timeout_ms = self.config.timeout_ms.max(BATCH_UPSERT_RPC_TIMEOUT_MS);
 
-        for rec in records {
-            self.register_job_commit_sha(&rec.job.id, &rec.job.commit_sha);
-            let Some(central) = CatalogStore::to_central_job_record(rec) else {
-                continue;
-            };
-            let key = (central.repo_key.clone(), central.branch_key.clone());
-            history_by_branch
-                .entry(key.clone())
-                .or_default()
-                .push(central.clone());
+        for (chunk_idx, chunk) in records.chunks(MAX_UPSERT_BATCH_RECORDS).enumerate() {
+            let mut central_records: Vec<CentralJobRecord> = Vec::with_capacity(chunk.len());
+            let mut dirty_branch_keys: std::collections::BTreeSet<(String, String)> =
+                std::collections::BTreeSet::new();
+            let mut dirty_sub_keys: std::collections::BTreeSet<(String, String, String)> =
+                std::collections::BTreeSet::new();
 
-            let existing_branch = branch_map.get(&key).cloned();
-            let history_ref = history_by_branch.get(&key);
-            if let Some(next_b) =
-                compute_next_branch_snapshot(existing_branch.as_ref(), rec, |_rk, _bk| {
-                    history_ref.and_then(|list| {
-                        list.iter()
-                            .filter(|j| j.status_state != "Skipped" && j.job_id != rec.job.id)
-                            .max_by_key(|j| (j.queued_at_us, j.updated_at_us))
-                            .map(|j| (j.job_id.clone(), j.record_json.clone(), j.queued_at_us))
+            for rec in chunk {
+                self.register_job_commit_sha(&rec.job.id, &rec.job.commit_sha);
+                let Some(central) = CatalogStore::to_central_job_record(rec) else {
+                    continue;
+                };
+                let key = (central.repo_key.clone(), central.branch_key.clone());
+                history_by_branch
+                    .entry(key.clone())
+                    .or_default()
+                    .push(central.clone());
+
+                let existing_branch = branch_map.get(&key).cloned();
+                let history_ref = history_by_branch.get(&key);
+                if let Some(next_b) =
+                    compute_next_branch_snapshot(existing_branch.as_ref(), rec, |_rk, _bk| {
+                        history_ref.and_then(|list| {
+                            list.iter()
+                                .filter(|j| j.status_state != "Skipped" && j.job_id != rec.job.id)
+                                .max_by_key(|j| (j.queued_at_us, j.updated_at_us))
+                                .map(|j| (j.job_id.clone(), j.record_json.clone(), j.queued_at_us))
+                        })
                     })
-                })
-            {
-                branch_map.insert(key.clone(), next_b);
-            }
+                {
+                    branch_map.insert(key.clone(), next_b);
+                    dirty_branch_keys.insert(key.clone());
+                }
 
-            let existing_subs: Vec<CentralSubmoduleSnapshot> = sub_map
-                .iter()
-                .filter(|((prk, bk, _), _)| prk == &key.0 && bk == &key.1)
-                .map(|(_, v)| v.clone())
-                .collect();
-            for next_s in compute_next_submodule_snapshots(&existing_subs, rec) {
-                sub_map.insert(
-                    (
+                let existing_subs: Vec<CentralSubmoduleSnapshot> = sub_map
+                    .iter()
+                    .filter(|((prk, bk, _), _)| prk == &key.0 && bk == &key.1)
+                    .map(|(_, v)| v.clone())
+                    .collect();
+                for next_s in compute_next_submodule_snapshots(&existing_subs, rec) {
+                    let sub_key = (
                         next_s.parent_repo_key.clone(),
                         next_s.branch_key.clone(),
                         next_s.submodule_key.clone(),
-                    ),
-                    next_s,
-                );
+                    );
+                    sub_map.insert(sub_key.clone(), next_s);
+                    dirty_sub_keys.insert(sub_key);
+                }
+
+                central_records.push(central);
             }
 
-            central_records.push(central);
-        }
+            if central_records.is_empty() {
+                continue;
+            }
 
-        let req = ControlRpcEnvelope::UpsertJobBatchReq(UpsertJobBatchRequest {
-            request_id: self.next_request_id("upsert-batch"),
-            records: central_records,
-            branch_snapshots: branch_map.into_values().collect(),
-            submodule_snapshots: sub_map.into_values().collect(),
-        });
+            let chunk_len = central_records.len();
+            let branch_snapshots = dirty_branch_keys
+                .into_iter()
+                .filter_map(|k| branch_map.get(&k).cloned())
+                .collect();
+            let submodule_snapshots = dirty_sub_keys
+                .into_iter()
+                .filter_map(|k| sub_map.get(&k).cloned())
+                .collect();
 
-        if let Err(e) = self.send_rpc_blocking(&req) {
-            warn!(count = records.len(), error = %e, "MuObserve UpsertJobBatchReq failed");
+            let req = ControlRpcEnvelope::UpsertJobBatchReq(UpsertJobBatchRequest {
+                request_id: self.next_request_id("upsert-batch"),
+                records: central_records,
+                branch_snapshots,
+                submodule_snapshots,
+            });
+
+            if let Err(e) = self.send_rpc_blocking_with_timeout(&req, batch_timeout_ms) {
+                warn!(
+                    chunk_index = chunk_idx,
+                    count = chunk_len,
+                    total_count = records.len(),
+                    timeout_ms = batch_timeout_ms,
+                    error = %e,
+                    "MuObserve UpsertJobBatchReq failed"
+                );
+            }
         }
     }
 
@@ -3571,6 +3622,124 @@ mod tests {
         assert_eq!(batched, expected);
         assert_eq!(branch_reqs.load(Ordering::SeqCst), 1 + targets.len() as u64);
         assert_eq!(sub_reqs.load(Ordering::SeqCst), 1 + targets.len() as u64);
+
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg_attr(miri, ignore)]
+    async fn test_upsert_records_batch_chunks_100_records_into_4_rpcs() {
+        use mu_observable_ipc::{
+            QueryBranchSnapshotsResponse, QuerySubmoduleSnapshotsResponse, UpsertJobRecordResponse,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+
+        let captured_chunks = Arc::new(std::sync::Mutex::new(
+            Vec::<(Vec<String>, Vec<String>)>::new(),
+        ));
+        let chunks_srv = captured_chunks.clone();
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let chunks_srv = chunks_srv.clone();
+                tokio::spawn(async move {
+                    while let Ok((hdr, payload)) = read_frame(&mut socket).await {
+                        if hdr.msg_type != MSG_TYPE_FORY_CONTROL {
+                            continue;
+                        }
+                        let resp = match decode_control_envelope(&payload).expect("decode req") {
+                            ControlRpcEnvelope::QueryBranchSnapshotsReq(req) => {
+                                ControlRpcEnvelope::QueryBranchSnapshotsResp(
+                                    QueryBranchSnapshotsResponse {
+                                        request_id: req.request_id,
+                                        snapshots: Vec::new(),
+                                    },
+                                )
+                            }
+                            ControlRpcEnvelope::QuerySubmoduleSnapshotsReq(req) => {
+                                ControlRpcEnvelope::QuerySubmoduleSnapshotsResp(
+                                    QuerySubmoduleSnapshotsResponse {
+                                        request_id: req.request_id,
+                                        snapshots: Vec::new(),
+                                    },
+                                )
+                            }
+                            ControlRpcEnvelope::UpsertJobBatchReq(req) => {
+                                let job_ids =
+                                    req.records.iter().map(|r| r.job_id.clone()).collect();
+                                let branch_keys = req
+                                    .branch_snapshots
+                                    .iter()
+                                    .map(|b| format!("{}:{}", b.repo_key, b.branch_key))
+                                    .collect();
+                                chunks_srv.lock().unwrap().push((job_ids, branch_keys));
+                                ControlRpcEnvelope::UpsertJobRecordResp(UpsertJobRecordResponse {
+                                    request_id: req.request_id,
+                                    accepted: true,
+                                    upserted_count: req.records.len() as u32,
+                                    error_message: None,
+                                })
+                            }
+                            other => panic!("unexpected RPC: {other:?}"),
+                        };
+                        let resp_bytes = encode_control_envelope(&resp).expect("encode resp");
+                        let resp_hdr = IpcHeader::new(
+                            MSG_TYPE_FORY_CONTROL,
+                            resp_bytes.len() as u32,
+                            0,
+                            hdr.sequence,
+                        );
+                        let _ = write_frame(&mut socket, &resp_hdr, &resp_bytes).await;
+                    }
+                });
+            }
+        });
+
+        let storage = MuObserveRemoteStorage::new(MuObserveRemoteConfig::plain_tcp(addr))
+            .expect("storage init");
+
+        let base_ts = chrono::DateTime::parse_from_rfc3339("2026-12-20T00:00:00Z")
+            .expect("ts")
+            .with_timezone(&chrono::Utc);
+        let records: Vec<JobRecord> = (0..100)
+            .map(|i| {
+                let ts = base_ts + chrono::Duration::seconds(i as i64);
+                let repo = format!("LMA1980/svc-{}", i / 25);
+                let mut rec = test_job_record(
+                    &format!("job-chunk-{i:03}"),
+                    &repo,
+                    "refs/heads/main",
+                    JobStatus::Completed {
+                        duration_secs: 10,
+                        exit_code: 0,
+                    },
+                    None,
+                );
+                rec.job.commit_sha = format!("{i:040x}");
+                rec.job.queued_at = ts;
+                rec
+            })
+            .collect();
+
+        ControllerStorage::upsert_records_batch(&storage, &records);
+
+        let chunks = captured_chunks.lock().unwrap().clone();
+        assert_eq!(chunks.len(), 4, "100 records must be sent in 4 batch RPCs");
+        let mut seen_ids = std::collections::BTreeSet::new();
+        for (idx, (job_ids, branch_keys)) in chunks.iter().enumerate() {
+            assert_eq!(job_ids.len(), 25, "chunk {idx} must carry 25 records");
+            assert_eq!(
+                branch_keys,
+                &vec![format!("lma1980/svc-{idx}:refs/heads/main")],
+                "chunk {idx} must only carry snapshots touched by that chunk"
+            );
+            for id in job_ids {
+                assert!(seen_ids.insert(id.clone()), "duplicate job id {id}");
+            }
+        }
+        assert_eq!(seen_ids.len(), 100);
 
         server.abort();
     }

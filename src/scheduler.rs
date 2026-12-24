@@ -2199,7 +2199,7 @@ mod post_ci_cd {
     use flate2::{read::GzDecoder, write::GzEncoder, Compression};
     use serde::{Deserialize, Serialize};
     use sha2::{Digest, Sha256};
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
     use std::io::Write;
     use std::path::{Component, Path, PathBuf};
     use std::time::{Duration, SystemTime};
@@ -2218,6 +2218,13 @@ mod post_ci_cd {
     }
 
     #[derive(Debug, Default, Deserialize)]
+    struct RawNodeRolloutOverride {
+        node_id: String,
+        #[serde(default)]
+        cross_compile_only: bool,
+    }
+
+    #[derive(Debug, Default, Deserialize)]
     struct RawCdDeployment {
         binary: Option<String>,
         install_path: Option<String>,
@@ -2225,6 +2232,8 @@ mod post_ci_cd {
         artifact: Option<String>,
         #[serde(default)]
         target_nodes: Vec<String>,
+        #[serde(default)]
+        node_overrides: Vec<RawNodeRolloutOverride>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2235,10 +2244,11 @@ mod post_ci_cd {
         pub(super) web_root: Option<String>,
         pub(super) artifact: Option<String>,
         pub(super) target_nodes: Vec<String>,
+        pub(super) cross_compile_only_nodes: BTreeSet<String>,
         pub(super) integration_tests: Vec<String>,
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub(super) enum ExpectedElfArch {
         X86_64,
         Riscv64,
@@ -2342,6 +2352,8 @@ mod post_ci_cd {
         #[serde(default)]
         target_nodes: Vec<String>,
         #[serde(default)]
+        node_overrides: Vec<RawNodeRolloutOverride>,
+        #[serde(default)]
         integration_tests: Option<serde_yaml::Value>,
     }
 
@@ -2397,6 +2409,15 @@ mod post_ci_cd {
             .any(|svc| svc.eq_ignore_ascii_case(&normalized_slug))
     }
 
+    fn collect_cross_compile_only_nodes(overrides: &[RawNodeRolloutOverride]) -> BTreeSet<String> {
+        overrides
+            .iter()
+            .filter(|ov| ov.cross_compile_only)
+            .map(|ov| ov.node_id.trim().to_ascii_lowercase())
+            .filter(|id| !id.is_empty())
+            .collect()
+    }
+
     pub(super) fn synthesize_cd_manifest_summary(
         repo_name: &str,
         muci_yaml: Option<&str>,
@@ -2419,6 +2440,7 @@ mod post_ci_cd {
         let is_spa = has_trunk_toml || is_static_web_service_name(&service_name);
         let artifact = clean_opt(cfg.artifact).or_else(|| is_spa.then(|| "dist".to_string()));
         let integration_tests = parse_integration_tests(cfg.integration_tests);
+        let cross_compile_only_nodes = collect_cross_compile_only_nodes(&cfg.node_overrides);
 
         Some(CdManifestSummary {
             service_name,
@@ -2427,6 +2449,7 @@ mod post_ci_cd {
             web_root: clean_opt(cfg.web_root),
             artifact,
             target_nodes: cfg.target_nodes,
+            cross_compile_only_nodes,
             integration_tests,
         })
     }
@@ -2443,6 +2466,8 @@ mod post_ci_cd {
             parsed.target_nodes
         };
         let integration_tests = parse_integration_tests(parsed.integration_tests);
+        let cross_compile_only_nodes =
+            collect_cross_compile_only_nodes(&parsed.deployment.node_overrides);
         CdManifestSummary {
             service_name,
             binary: clean_opt(parsed.deployment.binary),
@@ -2450,6 +2475,7 @@ mod post_ci_cd {
             web_root: clean_opt(parsed.deployment.web_root),
             artifact: clean_opt(parsed.deployment.artifact),
             target_nodes,
+            cross_compile_only_nodes,
             integration_tests,
         }
     }
@@ -2483,6 +2509,54 @@ mod post_ci_cd {
         } else {
             None
         }
+    }
+
+    pub(super) fn effective_target_nodes(summary: &CdManifestSummary) -> Vec<String> {
+        summary
+            .target_nodes
+            .iter()
+            .filter(|raw| {
+                let norm = raw.trim().to_ascii_lowercase();
+                !norm.is_empty() && !summary.cross_compile_only_nodes.contains(&norm)
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub(super) fn infer_effective_target_arch(
+        summary: &CdManifestSummary,
+    ) -> Option<ExpectedElfArch> {
+        let active_nodes = effective_target_nodes(summary);
+        infer_target_arch_from_nodes(&active_nodes)
+    }
+
+    pub(super) fn heterogeneous_target_arches_error(summary: &CdManifestSummary) -> Option<String> {
+        if is_static_web_deployment(summary) {
+            return None;
+        }
+        let active_nodes = effective_target_nodes(summary);
+        let mut detected = BTreeSet::new();
+        let mut has_unknown_arch = false;
+        for raw_node in &active_nodes {
+            let node = raw_node.trim().to_ascii_lowercase();
+            if node.contains("riscv64") || node.contains("riscv") {
+                detected.insert(ExpectedElfArch::Riscv64);
+            } else if node.contains("aarch64") || node.contains("arm64") {
+                detected.insert(ExpectedElfArch::Aarch64);
+            } else if node.contains("x86_64") || node.contains("amd64") {
+                detected.insert(ExpectedElfArch::X86_64);
+            } else {
+                has_unknown_arch = true;
+            }
+        }
+        if detected.len() > 1 || (detected.len() == 1 && has_unknown_arch) {
+            let arch_labels: Vec<&'static str> = detected.into_iter().map(|a| a.label()).collect();
+            return Some(format!(
+                "Skipping automatic single-binary post-CI CD trigger for service '{}': active target_nodes {:?} span heterogeneous or mixed architectures (detected {:?}, unknown_arch={has_unknown_arch}) and per-architecture binary_digests_by_arch/it_archive_digests_by_arch artifacts are not built by this controller",
+                summary.service_name, active_nodes, arch_labels
+            ));
+        }
+        None
     }
 
     fn parse_elf_machine(bytes: &[u8]) -> Option<(u8, u16)> {
@@ -3079,7 +3153,7 @@ mod post_ci_cd {
         repo_name: &str,
         summary: &CdManifestSummary,
     ) -> Result<PackagedArtifact, String> {
-        let expected_arch = infer_target_arch_from_nodes(&summary.target_nodes);
+        let expected_arch = infer_effective_target_arch(summary);
         let candidates = candidate_binary_names(summary, repo_name);
         let target_dirs = candidate_prebuilt_target_dirs(workspace_root, Some(target_dir))?;
 
@@ -3805,7 +3879,7 @@ mod post_ci_cd {
         commit_sha: &str,
         artifact_sha256: &str,
     ) -> Result<PackagedArtifact, String> {
-        let expected_arch = infer_target_arch_from_nodes(&summary.target_nodes);
+        let expected_arch = infer_effective_target_arch(summary);
         let target_dir = resolve_release_target_dir(repo_workspace);
         let ctx = CompiledSmokePackageCtx {
             checkout_dir: repo_workspace,
@@ -5194,6 +5268,10 @@ mod post_ci_cd {
         commit_sha: &str,
         summary: &CdManifestSummary,
     ) -> Result<(PackagedArtifact, PackagedArtifact), String> {
+        if let Some(reason) = heterogeneous_target_arches_error(summary) {
+            return Err(reason);
+        }
+
         let direct_err = match resolve_and_package_artifact(repo_workspace, repo_name, summary) {
             Ok(binary) => {
                 let it_archive =
@@ -5210,7 +5288,7 @@ mod post_ci_cd {
         let ephemeral = EphemeralCheckoutDir::create()?;
         materialize_git_commit_to_dir(repo_workspace, commit_sha, ephemeral.path())?;
         let target_dir = resolve_release_target_dir(repo_workspace);
-        let expected_arch = infer_target_arch_from_nodes(&summary.target_nodes);
+        let expected_arch = infer_effective_target_arch(summary);
         let cargo_ws_dirs = discover_cargo_workspace_dirs(ephemeral.path())?;
 
         let binary = if is_static_web_deployment(summary) {
@@ -5565,6 +5643,17 @@ pub async fn trigger_post_ci_cd_pipeline_with_config(
             None => return false,
         }
     };
+    if let Some(reason) = post_ci_cd::heterogeneous_target_arches_error(&summary) {
+        warn!(
+            job_id = %job.id,
+            repo = %job.repo_name,
+            service = %summary.service_name,
+            target_nodes = ?summary.target_nodes,
+            "{reason}"
+        );
+        return false;
+    }
+
     let (client, cert_san) = match post_ci_cd::build_cd_http_client(
         endpoints.tls_ca_path,
         endpoints.tls_cert_path,
@@ -7142,6 +7231,184 @@ on_action:
                 "worker-riscv64".to_string(),
                 "worker-aarch64".to_string(),
             ]),
+            None
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn test_heterogeneous_target_nodes_skip_untyped_binary_cd_trigger() {
+        use axum::{routing::post, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let reg_hits = Arc::new(AtomicUsize::new(0));
+        let cd_hits = Arc::new(AtomicUsize::new(0));
+        let reg_c = reg_hits.clone();
+        let cd_c = cd_hits.clone();
+
+        let mock_app = Router::new()
+            .route(
+                "/api/v1/bundles/it",
+                post(move || {
+                    let c = reg_c.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        axum::http::StatusCode::OK
+                    }
+                }),
+            )
+            .route(
+                "/api/cd/deploy",
+                post(move || {
+                    let c = cd_c.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        axum::http::StatusCode::OK
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let cases = [
+            vec!["worker-x86_64", "worker-riscv64", "worker-aarch64"],
+            vec!["node-a", "worker-riscv64", "worker-aarch64"],
+            vec!["node-a", "worker-riscv64"],
+            vec!["worker-riscv64", "worker-aarch64"],
+        ];
+
+        for nodes in cases {
+            let dir = tempdir().unwrap();
+            let mucd_dir = dir.path().join(".mucd");
+            std::fs::create_dir_all(&mucd_dir).unwrap();
+            let nodes_yaml: String = nodes.iter().map(|n| format!("  - \"{n}\"\n")).collect();
+            let manifest = format!(
+                "version: \"1\"\nservice: \"mu-agent-demo\"\ndeployment:\n  binary: \"mu-agent-demo\"\n  target_nodes:\n{nodes_yaml}"
+            );
+            std::fs::write(mucd_dir.join("mu-cd.yml"), &manifest).unwrap();
+            let rel_dir = dir.path().join("target/release");
+            std::fs::create_dir_all(&rel_dir).unwrap();
+            std::fs::write(rel_dir.join("mu-agent-demo"), make_test_elf_header(0x003E)).unwrap();
+
+            let summary = post_ci_cd::parse_cd_manifest_summary(&manifest, "LMA1980/mu-agent-demo");
+            let err = post_ci_cd::package_post_ci_artifacts(
+                dir.path(),
+                "LMA1980/mu-agent-demo",
+                "0123456789abcdef0123456789abcdef01234567",
+                &summary,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("heterogeneous") && err.contains("binary_digests_by_arch"),
+                "unexpected error for {nodes:?}: {err}"
+            );
+
+            let job = Job {
+                id: "job-hetero-1".to_string(),
+                event_type: "push".to_string(),
+                repo_name: "LMA1980/mu-agent-demo".to_string(),
+                clone_url: "https://github.com/LMA1980/mu-agent-demo.git".to_string(),
+                commit_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                ref_name: "refs/heads/main".to_string(),
+                sender: "LMA1980".to_string(),
+                pr_number: None,
+                queued_at: Utc::now(),
+            };
+            let base = format!("http://{addr}");
+            let cfg = PostCiCdEndpointConfig {
+                muregist_api_url: Some(&base),
+                muconde_cd_api_url: Some(&base),
+                cd_api_token: Some("test-cd-token"),
+                ..Default::default()
+            };
+            assert!(
+                !trigger_post_ci_cd_pipeline_with_config(&job, dir.path(), &cfg).await,
+                "must refuse untyped single-binary CD trigger for {nodes:?}"
+            );
+        }
+        assert_eq!(reg_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(cd_hits.load(Ordering::SeqCst), 0);
+
+        // cross_compile_only: true excludes the alternate ISA node from runtime dispatch.
+        let excluded_yaml = concat!(
+            "version: \"1\"\n",
+            "service: \"mu-agent-demo\"\n",
+            "deployment:\n",
+            "  binary: \"mu-agent-demo\"\n",
+            "  target_nodes:\n",
+            "    - \"worker-x86_64\"\n",
+            "    - \"worker-riscv64\"\n",
+            "  node_overrides:\n",
+            "    - node_id: \"worker-riscv64\"\n",
+            "      cross_compile_only: true\n",
+        );
+        let excluded_summary =
+            post_ci_cd::parse_cd_manifest_summary(excluded_yaml, "LMA1980/mu-agent-demo");
+        assert_eq!(
+            post_ci_cd::heterogeneous_target_arches_error(&excluded_summary),
+            None
+        );
+        assert_eq!(
+            post_ci_cd::infer_effective_target_arch(&excluded_summary),
+            Some(post_ci_cd::ExpectedElfArch::X86_64)
+        );
+
+        let generic_plus_excluded_yaml = concat!(
+            "version: \"1\"\n",
+            "service: \"mu-agent-demo\"\n",
+            "deployment:\n",
+            "  binary: \"mu-agent-demo\"\n",
+            "  target_nodes:\n",
+            "    - \"node-a\"\n",
+            "    - \"worker-riscv64\"\n",
+            "  node_overrides:\n",
+            "    - node_id: \"worker-riscv64\"\n",
+            "      cross_compile_only: true\n",
+        );
+        let generic_plus_excluded = post_ci_cd::parse_cd_manifest_summary(
+            generic_plus_excluded_yaml,
+            "LMA1980/mu-agent-demo",
+        );
+        assert_eq!(
+            post_ci_cd::heterogeneous_target_arches_error(&generic_plus_excluded),
+            None
+        );
+
+        // Static web deployments remain allowed across heterogeneous target nodes.
+        let web_yaml = concat!(
+            "version: \"1\"\n",
+            "service: \"mu-console\"\n",
+            "deployment:\n",
+            "  web_root: \"/var/www/mu-console\"\n",
+            "  artifact: \"dist\"\n",
+            "  target_nodes:\n",
+            "    - \"node-a\"\n",
+            "    - \"worker-riscv64\"\n",
+            "    - \"worker-aarch64\"\n",
+        );
+        let web_summary = post_ci_cd::parse_cd_manifest_summary(web_yaml, "LMA1980/mu-console");
+        assert_eq!(
+            post_ci_cd::heterogeneous_target_arches_error(&web_summary),
+            None
+        );
+
+        // Generic-only aliases remain compatible with single-arch deployments.
+        let generic_yaml = concat!(
+            "version: \"1\"\n",
+            "service: \"mu-agent-demo\"\n",
+            "deployment:\n",
+            "  binary: \"mu-agent-demo\"\n",
+            "  target_nodes:\n",
+            "    - \"node-a\"\n",
+            "    - \"node-b\"\n",
+        );
+        let generic_summary =
+            post_ci_cd::parse_cd_manifest_summary(generic_yaml, "LMA1980/mu-agent-demo");
+        assert_eq!(
+            post_ci_cd::heterogeneous_target_arches_error(&generic_summary),
             None
         );
     }

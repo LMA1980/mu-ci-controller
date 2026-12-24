@@ -756,7 +756,7 @@ pub async fn health_check(headers: HeaderMap, State(state): State<Arc<AppState>>
         serde_json::json!({
             "status": "ok",
             "service": "ActionRunner-rs",
-            "arch": "riscv64",
+            "arch": std::env::consts::ARCH,
             "version": env!("CARGO_PKG_VERSION"),
             "controller_id": controller_id,
             "ha_role": state.job_store.ha_role().as_str(),
