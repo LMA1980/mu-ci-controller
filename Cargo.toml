@@ -1,6 +1,6 @@
 [package]
 name = "mu-ci-controller"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "WebAPI, Ingress, DAG Stage Scheduler, and SVG Scorecard Controller for the Distributed Mu-CI Platform"
 license = "AGPL-3.0-only"

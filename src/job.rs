@@ -2140,6 +2140,15 @@ impl JobStore {
         self.run_storage_op(|db| db.find_card_context(repo, branch))
     }
 
+    /// Batch-resolves `(latest_active_or_completed, latest_completed)` for multiple `(repo, branch)`
+    /// pairs using a single storage backend round-trip when supported.
+    pub async fn find_card_contexts_batch(
+        &self,
+        targets: &[(String, Option<String>)],
+    ) -> Vec<(Option<JobRecord>, Option<JobRecord>)> {
+        self.run_storage_op(|db| db.find_card_contexts_batch(targets))
+    }
+
     pub async fn find_submodule_job(
         &self,
         parent_repo: &str,

@@ -142,6 +142,18 @@ pub trait ControllerStorage: Send + Sync {
         branch: Option<&str>,
     ) -> (Option<JobRecord>, Option<JobRecord>);
 
+    /// Batch-resolves `(latest_active_or_completed, latest_completed)` for multiple
+    /// `(repo, branch)` pairs in order, avoiding repeated snapshot fetches on remote backends.
+    fn find_card_contexts_batch(
+        &self,
+        targets: &[(String, Option<String>)],
+    ) -> Vec<(Option<JobRecord>, Option<JobRecord>)> {
+        targets
+            .iter()
+            .map(|(repo, branch)| self.find_card_context(repo, branch.as_deref()))
+            .collect()
+    }
+
     /// Finds the latest completed (`Completed` or `Failed`) job for a specific submodule.
     fn find_submodule_completed(
         &self,
@@ -1878,6 +1890,39 @@ pub(crate) fn resolve_submodule_from_snapshots(
     (None, None)
 }
 
+fn resolve_card_context_from_snapshots(
+    branch_snapshots: &[CentralBranchSnapshot],
+    sub_snapshots: &[CentralSubmoduleSnapshot],
+    repo: &str,
+    branch: Option<&str>,
+) -> (Option<JobRecord>, Option<JobRecord>) {
+    let (mut direct_active, mut direct_completed) =
+        resolve_direct_repo_from_snapshots(branch_snapshots, repo, branch);
+    let (sub_active, sub_completed) =
+        resolve_submodule_from_snapshots(sub_snapshots, branch_snapshots, None, repo, branch);
+
+    if let (Some(ref mut d_comp), Some(ref s_comp)) = (&mut direct_completed, &sub_completed) {
+        if d_comp.metrics.is_none() && s_comp.metrics.is_some() {
+            d_comp.metrics = s_comp.metrics.clone();
+        }
+    }
+    if let (Some(ref mut d_act), Some(ref s_act)) = (&mut direct_active, &sub_active) {
+        if matches!(
+            d_act.status,
+            JobStatus::Completed { .. } | JobStatus::Failed { .. }
+        ) && d_act.metrics.is_none()
+            && s_act.metrics.is_some()
+        {
+            d_act.metrics = s_act.metrics.clone();
+        }
+    }
+
+    if direct_active.is_some() || direct_completed.is_some() {
+        return (direct_active, direct_completed);
+    }
+    (sub_active, sub_completed)
+}
+
 impl ControllerStorage for MuObserveRemoteStorage {
     fn upsert_record(&self, record: &JobRecord) {
         self.register_job_commit_sha(&record.job.id, &record.job.commit_sha);
@@ -2079,32 +2124,29 @@ impl ControllerStorage for MuObserveRemoteStorage {
     ) -> (Option<JobRecord>, Option<JobRecord>) {
         let branch_snapshots = self.load_branch_snapshots(None, None);
         let sub_snapshots = self.load_submodule_snapshots(None, None, None);
+        resolve_card_context_from_snapshots(&branch_snapshots, &sub_snapshots, repo, branch)
+    }
 
-        let (mut direct_active, mut direct_completed) =
-            resolve_direct_repo_from_snapshots(&branch_snapshots, repo, branch);
-        let (sub_active, sub_completed) =
-            resolve_submodule_from_snapshots(&sub_snapshots, &branch_snapshots, None, repo, branch);
-
-        if let (Some(ref mut d_comp), Some(ref s_comp)) = (&mut direct_completed, &sub_completed) {
-            if d_comp.metrics.is_none() && s_comp.metrics.is_some() {
-                d_comp.metrics = s_comp.metrics.clone();
-            }
+    fn find_card_contexts_batch(
+        &self,
+        targets: &[(String, Option<String>)],
+    ) -> Vec<(Option<JobRecord>, Option<JobRecord>)> {
+        if targets.is_empty() {
+            return Vec::new();
         }
-        if let (Some(ref mut d_act), Some(ref s_act)) = (&mut direct_active, &sub_active) {
-            if matches!(
-                d_act.status,
-                JobStatus::Completed { .. } | JobStatus::Failed { .. }
-            ) && d_act.metrics.is_none()
-                && s_act.metrics.is_some()
-            {
-                d_act.metrics = s_act.metrics.clone();
-            }
-        }
-
-        if direct_active.is_some() || direct_completed.is_some() {
-            return (direct_active, direct_completed);
-        }
-        (sub_active, sub_completed)
+        let branch_snapshots = self.load_branch_snapshots(None, None);
+        let sub_snapshots = self.load_submodule_snapshots(None, None, None);
+        targets
+            .iter()
+            .map(|(repo, branch)| {
+                resolve_card_context_from_snapshots(
+                    &branch_snapshots,
+                    &sub_snapshots,
+                    repo,
+                    branch.as_deref(),
+                )
+            })
+            .collect()
     }
 
     fn find_submodule_card_context(
@@ -3133,5 +3175,403 @@ mod tests {
         assert_eq!(snap[2].severity_number, 9);
         assert_eq!(snap[2].severity_text, "INFO");
         assert_eq!(snap[2].service_name, "mu-ci-controller");
+    }
+
+    fn test_job_record(
+        id: &str,
+        repo: &str,
+        branch: &str,
+        status: JobStatus,
+        metrics: Option<JobMetrics>,
+    ) -> JobRecord {
+        let ts = chrono::DateTime::from_timestamp(1_700_000_000, 0).expect("valid timestamp");
+        JobRecord {
+            job: Job {
+                id: id.to_string(),
+                event_type: "push".to_string(),
+                repo_name: repo.to_string(),
+                clone_url: format!("https://github.com/{repo}.git"),
+                commit_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                ref_name: format!("refs/heads/{branch}"),
+                sender: "tester".to_string(),
+                pr_number: None,
+                queued_at: ts,
+            },
+            status,
+            log_file: std::path::PathBuf::from(format!("{id}.log")),
+            updated_at: ts,
+            metrics,
+            stages: Vec::new(),
+        }
+    }
+
+    fn sample_card_snapshots() -> (Vec<CentralBranchSnapshot>, Vec<CentralSubmoduleSnapshot>) {
+        let direct_metrics = JobMetrics {
+            quality_score: 91,
+            letter_grade: "A".to_string(),
+            coverage_pct: Some(88.5),
+            benchmark_summary: None,
+            tests_passed: 42,
+            tests_total: 42,
+            advisories_count: 0,
+            clippy_warnings: 0,
+            submodules: BTreeMap::new(),
+        };
+        let sub_metrics = JobMetrics {
+            quality_score: 96,
+            letter_grade: "A+".to_string(),
+            coverage_pct: Some(94.0),
+            benchmark_summary: Some("10.0 ns/iter".to_string()),
+            tests_passed: 18,
+            tests_total: 18,
+            advisories_count: 0,
+            clippy_warnings: 0,
+            submodules: BTreeMap::new(),
+        };
+        let ts = chrono::DateTime::from_timestamp(1_700_000_100, 0).expect("valid timestamp");
+
+        let direct_only_act = test_job_record(
+            "job-direct-act",
+            "LMA1980/alpha",
+            "main",
+            JobStatus::Running { started_at: ts },
+            None,
+        );
+        let direct_only_comp = test_job_record(
+            "job-direct-comp",
+            "LMA1980/alpha",
+            "main",
+            JobStatus::Completed {
+                duration_secs: 12,
+                exit_code: 0,
+            },
+            Some(direct_metrics),
+        );
+
+        let backfill_act_term = test_job_record(
+            "job-bf-act",
+            "LMA1980/beta",
+            "main",
+            JobStatus::Failed {
+                error: "exit 1".to_string(),
+            },
+            None,
+        );
+        let backfill_comp_none = test_job_record(
+            "job-bf-comp",
+            "LMA1980/beta",
+            "main",
+            JobStatus::Completed {
+                duration_secs: 20,
+                exit_code: 0,
+            },
+            None,
+        );
+        let backfill_sub_act = test_job_record(
+            "job-bf-sub-act",
+            "LMA1980/beta",
+            "main",
+            JobStatus::Completed {
+                duration_secs: 20,
+                exit_code: 0,
+            },
+            Some(sub_metrics.clone()),
+        );
+        let backfill_sub_comp = test_job_record(
+            "job-bf-sub-comp",
+            "LMA1980/beta",
+            "main",
+            JobStatus::Completed {
+                duration_secs: 20,
+                exit_code: 0,
+            },
+            Some(sub_metrics.clone()),
+        );
+
+        let running_act_no_backfill = test_job_record(
+            "job-gamma-act",
+            "LMA1980/gamma",
+            "main",
+            JobStatus::Running { started_at: ts },
+            None,
+        );
+        let gamma_sub_act = test_job_record(
+            "job-gamma-sub-act",
+            "LMA1980/gamma",
+            "main",
+            JobStatus::Completed {
+                duration_secs: 9,
+                exit_code: 0,
+            },
+            Some(sub_metrics.clone()),
+        );
+
+        let sub_only_act = test_job_record(
+            "job-sub-only-act",
+            "LMA1980/delta-parent",
+            "main",
+            JobStatus::Completed {
+                duration_secs: 5,
+                exit_code: 0,
+            },
+            Some(sub_metrics.clone()),
+        );
+        let sub_only_comp = test_job_record(
+            "job-sub-only-comp",
+            "LMA1980/delta-parent",
+            "main",
+            JobStatus::Completed {
+                duration_secs: 5,
+                exit_code: 0,
+            },
+            Some(sub_metrics),
+        );
+
+        let branch_snapshots = vec![
+            CentralBranchSnapshot {
+                repo_key: "lma1980/alpha".to_string(),
+                branch_key: "main".to_string(),
+                repo_name: "LMA1980/alpha".to_string(),
+                ref_name: "refs/heads/main".to_string(),
+                latest_active_job_id: Some(direct_only_act.job.id.clone()),
+                latest_active_json: Some(serde_json::to_string(&direct_only_act).unwrap()),
+                latest_active_queued_us: Some(200),
+                latest_completed_job_id: Some(direct_only_comp.job.id.clone()),
+                latest_completed_json: Some(serde_json::to_string(&direct_only_comp).unwrap()),
+                latest_completed_queued_us: Some(100),
+            },
+            CentralBranchSnapshot {
+                repo_key: "lma1980/beta".to_string(),
+                branch_key: "main".to_string(),
+                repo_name: "LMA1980/beta".to_string(),
+                ref_name: "refs/heads/main".to_string(),
+                latest_active_job_id: Some(backfill_act_term.job.id.clone()),
+                latest_active_json: Some(serde_json::to_string(&backfill_act_term).unwrap()),
+                latest_active_queued_us: Some(250),
+                latest_completed_job_id: Some(backfill_comp_none.job.id.clone()),
+                latest_completed_json: Some(serde_json::to_string(&backfill_comp_none).unwrap()),
+                latest_completed_queued_us: Some(150),
+            },
+            CentralBranchSnapshot {
+                repo_key: "lma1980/gamma".to_string(),
+                branch_key: "main".to_string(),
+                repo_name: "LMA1980/gamma".to_string(),
+                ref_name: "refs/heads/main".to_string(),
+                latest_active_job_id: Some(running_act_no_backfill.job.id.clone()),
+                latest_active_json: Some(serde_json::to_string(&running_act_no_backfill).unwrap()),
+                latest_active_queued_us: Some(300),
+                latest_completed_job_id: None,
+                latest_completed_json: None,
+                latest_completed_queued_us: None,
+            },
+        ];
+
+        let sub_snapshots = vec![
+            CentralSubmoduleSnapshot {
+                parent_repo_key: "lma1980/parent".to_string(),
+                branch_key: "main".to_string(),
+                submodule_key: "beta".to_string(),
+                submodule_path_key: "beta".to_string(),
+                latest_active_job_id: Some(backfill_sub_act.job.id.clone()),
+                latest_active_json: Some(serde_json::to_string(&backfill_sub_act).unwrap()),
+                latest_active_queued_us: Some(240),
+                latest_completed_job_id: Some(backfill_sub_comp.job.id.clone()),
+                latest_completed_json: Some(serde_json::to_string(&backfill_sub_comp).unwrap()),
+                latest_completed_queued_us: Some(140),
+            },
+            CentralSubmoduleSnapshot {
+                parent_repo_key: "lma1980/parent".to_string(),
+                branch_key: "main".to_string(),
+                submodule_key: "gamma".to_string(),
+                submodule_path_key: "gamma".to_string(),
+                latest_active_job_id: Some(gamma_sub_act.job.id.clone()),
+                latest_active_json: Some(serde_json::to_string(&gamma_sub_act).unwrap()),
+                latest_active_queued_us: Some(290),
+                latest_completed_job_id: None,
+                latest_completed_json: None,
+                latest_completed_queued_us: None,
+            },
+            CentralSubmoduleSnapshot {
+                parent_repo_key: "lma1980/delta-parent".to_string(),
+                branch_key: "main".to_string(),
+                submodule_key: "delta-sub".to_string(),
+                submodule_path_key: "delta-sub".to_string(),
+                latest_active_job_id: Some(sub_only_act.job.id.clone()),
+                latest_active_json: Some(serde_json::to_string(&sub_only_act).unwrap()),
+                latest_active_queued_us: Some(220),
+                latest_completed_job_id: Some(sub_only_comp.job.id.clone()),
+                latest_completed_json: Some(serde_json::to_string(&sub_only_comp).unwrap()),
+                latest_completed_queued_us: Some(120),
+            },
+        ];
+
+        (branch_snapshots, sub_snapshots)
+    }
+
+    #[test]
+    fn test_resolve_card_context_from_snapshots_direct_submodule_and_backfill() {
+        let (branches, subs) = sample_card_snapshots();
+
+        // Direct repo preserves its own metrics and active record.
+        let (act, comp) =
+            resolve_card_context_from_snapshots(&branches, &subs, "LMA1980/alpha", Some("main"));
+        assert_eq!(
+            act.as_ref().map(|r| r.job.id.as_str()),
+            Some("job-direct-act")
+        );
+        assert_eq!(
+            comp.as_ref()
+                .and_then(|r| r.metrics.as_ref())
+                .map(|m| m.quality_score),
+            Some(91)
+        );
+
+        // Direct repo with missing metrics backfills from matching submodule for completed & terminal active.
+        let (act, comp) =
+            resolve_card_context_from_snapshots(&branches, &subs, "LMA1980/beta", Some("main"));
+        assert_eq!(act.as_ref().map(|r| r.job.id.as_str()), Some("job-bf-act"));
+        assert_eq!(
+            act.as_ref()
+                .and_then(|r| r.metrics.as_ref())
+                .map(|m| m.quality_score),
+            Some(96)
+        );
+        assert_eq!(
+            comp.as_ref().map(|r| r.job.id.as_str()),
+            Some("job-bf-comp")
+        );
+        assert_eq!(
+            comp.as_ref()
+                .and_then(|r| r.metrics.as_ref())
+                .map(|m| m.quality_score),
+            Some(96)
+        );
+
+        // Non-terminal Running direct active does not backfill submodule metrics.
+        let (act, comp) =
+            resolve_card_context_from_snapshots(&branches, &subs, "LMA1980/gamma", Some("main"));
+        assert_eq!(
+            act.as_ref().map(|r| r.job.id.as_str()),
+            Some("job-gamma-act")
+        );
+        assert!(act.as_ref().and_then(|r| r.metrics.as_ref()).is_none());
+        assert!(comp.is_none());
+
+        // Submodule-only fallback returns submodule snapshot records.
+        let (act, comp) = resolve_card_context_from_snapshots(
+            &branches,
+            &subs,
+            "LMA1980/delta-sub",
+            Some("main"),
+        );
+        assert_eq!(
+            act.as_ref().map(|r| r.job.id.as_str()),
+            Some("job-sub-only-act")
+        );
+        assert_eq!(
+            comp.as_ref().map(|r| r.job.id.as_str()),
+            Some("job-sub-only-comp")
+        );
+
+        // Unknown repo resolves to (None, None).
+        assert_eq!(
+            resolve_card_context_from_snapshots(&branches, &subs, "LMA1980/missing", Some("main")),
+            (None, None)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg_attr(miri, ignore)]
+    async fn test_find_card_contexts_batch_matches_single_and_fetches_once() {
+        use mu_observable_ipc::{QueryBranchSnapshotsResponse, QuerySubmoduleSnapshotsResponse};
+
+        let (branches, subs) = sample_card_snapshots();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+
+        let branch_reqs = Arc::new(AtomicU64::new(0));
+        let sub_reqs = Arc::new(AtomicU64::new(0));
+        let b_cnt = branch_reqs.clone();
+        let s_cnt = sub_reqs.clone();
+        let b_data = branches.clone();
+        let s_data = subs.clone();
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let b_cnt = b_cnt.clone();
+                let s_cnt = s_cnt.clone();
+                let b_data = b_data.clone();
+                let s_data = s_data.clone();
+                tokio::spawn(async move {
+                    while let Ok((hdr, payload)) = read_frame(&mut socket).await {
+                        if hdr.msg_type != MSG_TYPE_FORY_CONTROL {
+                            continue;
+                        }
+                        let resp = match decode_control_envelope(&payload).expect("decode req") {
+                            ControlRpcEnvelope::QueryBranchSnapshotsReq(req) => {
+                                b_cnt.fetch_add(1, Ordering::SeqCst);
+                                ControlRpcEnvelope::QueryBranchSnapshotsResp(
+                                    QueryBranchSnapshotsResponse {
+                                        request_id: req.request_id,
+                                        snapshots: b_data.clone(),
+                                    },
+                                )
+                            }
+                            ControlRpcEnvelope::QuerySubmoduleSnapshotsReq(req) => {
+                                s_cnt.fetch_add(1, Ordering::SeqCst);
+                                ControlRpcEnvelope::QuerySubmoduleSnapshotsResp(
+                                    QuerySubmoduleSnapshotsResponse {
+                                        request_id: req.request_id,
+                                        snapshots: s_data.clone(),
+                                    },
+                                )
+                            }
+                            other => panic!("unexpected RPC: {other:?}"),
+                        };
+                        let resp_bytes = encode_control_envelope(&resp).expect("encode resp");
+                        let resp_hdr = IpcHeader::new(
+                            MSG_TYPE_FORY_CONTROL,
+                            resp_bytes.len() as u32,
+                            0,
+                            hdr.sequence,
+                        );
+                        let _ = write_frame(&mut socket, &resp_hdr, &resp_bytes).await;
+                    }
+                });
+            }
+        });
+
+        let storage = MuObserveRemoteStorage::new(MuObserveRemoteConfig::plain_tcp(addr))
+            .expect("storage init");
+
+        // Empty batch issues zero RPCs.
+        let empty = ControllerStorage::find_card_contexts_batch(&storage, &[]);
+        assert!(empty.is_empty());
+        assert_eq!(branch_reqs.load(Ordering::SeqCst), 0);
+        assert_eq!(sub_reqs.load(Ordering::SeqCst), 0);
+
+        let targets = vec![
+            ("LMA1980/alpha".to_string(), Some("main".to_string())),
+            ("LMA1980/beta".to_string(), Some("main".to_string())),
+            ("LMA1980/gamma".to_string(), Some("main".to_string())),
+            ("LMA1980/delta-sub".to_string(), Some("main".to_string())),
+            ("LMA1980/missing".to_string(), Some("main".to_string())),
+        ];
+
+        let batched = ControllerStorage::find_card_contexts_batch(&storage, &targets);
+        assert_eq!(branch_reqs.load(Ordering::SeqCst), 1);
+        assert_eq!(sub_reqs.load(Ordering::SeqCst), 1);
+
+        let expected: Vec<_> = targets
+            .iter()
+            .map(|(repo, branch)| {
+                ControllerStorage::find_card_context(&storage, repo, branch.as_deref())
+            })
+            .collect();
+        assert_eq!(batched, expected);
+        assert_eq!(branch_reqs.load(Ordering::SeqCst), 1 + targets.len() as u64);
+        assert_eq!(sub_reqs.load(Ordering::SeqCst), 1 + targets.len() as u64);
+
+        server.abort();
     }
 }
