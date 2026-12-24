@@ -367,10 +367,10 @@ pub async fn handle_webhook(
     }
 
     // 6. Record repository / branch / pull-request topology for the console (read-only,
-    //    never affects the webhook outcome).
+    //    never affects the webhook outcome; remote storage persistence is deferred off the HTTP path).
     state
         .console
-        .observe_webhook(&event, &payload, &state.job_store)
+        .observe_webhook_deferred_remote_persist(&event, &payload, &state.job_store)
         .await;
 
     // 7. Handle Specific GitHub Events
@@ -726,15 +726,22 @@ pub async fn handle_webhook(
 
     let _ = state.tx.try_send(job);
 
-    crate::scheduler::report_queued_github_status(
-        &state.config,
-        &state.job_store,
-        &final_job_id,
-        &repo_name,
-        &commit_sha,
-        enqueue_res.queue_position,
-    )
-    .await;
+    let status_state = Arc::clone(&state);
+    let status_job_id = final_job_id.clone();
+    let status_repo = repo_name.clone();
+    let status_sha = commit_sha.clone();
+    let status_queue_pos = enqueue_res.queue_position;
+    tokio::spawn(async move {
+        crate::scheduler::report_queued_github_status(
+            &status_state.config,
+            &status_state.job_store,
+            &status_job_id,
+            &status_repo,
+            &status_sha,
+            status_queue_pos,
+        )
+        .await;
+    });
 
     if !enqueue_res.superseded_jobs.is_empty() {
         for sup_id in &enqueue_res.superseded_jobs {
@@ -1147,6 +1154,18 @@ mod tests {
         assert_eq!(status, StatusCode::ACCEPTED);
         let job_id = json["job_id"].as_str().unwrap().to_string();
 
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if !captured.lock().await.is_empty() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "spawned queued GitHub status was not delivered within 2s"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
         let events = captured.lock().await;
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].repo, "LMA1980/ActionRunner-rs");
@@ -1162,6 +1181,85 @@ mod tests {
             events[0].body["target_url"],
             format!("https://hook.lma1980.duckdns.org/web/#/jobs/{job_id}")
         );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn test_webhook_returns_immediately_when_github_status_endpoint_is_slow() {
+        use axum::{routing::post, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let mock_github = Router::new().route(
+            "/repos/{owner}/{repo}/statuses/{sha}",
+            post(move || {
+                let h = hits_clone.clone();
+                async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                    h.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::CREATED
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_github).await;
+        });
+
+        let secret = "slow-gh-secret";
+        let (mut state_arc, _rx) = make_test_state(Some(secret), false, false);
+        Arc::get_mut(&mut state_arc).unwrap().config.github_token =
+            Some(format!("ghs_unit_test_tok@http://{addr}"));
+
+        let commit = "11223344556677889900aabbccddeeff00112233";
+        let pr_payload = serde_json::json!({
+            "repository": {
+                "full_name": "LMA1980/ActionRunner-rs",
+                "clone_url": "https://github.com/LMA1980/ActionRunner-rs.git"
+            },
+            "action": "opened",
+            "pull_request": {
+                "head": {
+                    "repo": {"full_name": "LMA1980/ActionRunner-rs"},
+                    "sha": commit,
+                    "ref": "feat/nonblocking-webhook"
+                },
+                "base": {"repo": {"full_name": "LMA1980/ActionRunner-rs"}, "ref": "main"},
+                "author_association": "OWNER"
+            }
+        })
+        .to_string();
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-github-event", "pull_request".parse().unwrap());
+        headers.insert(
+            "x-hub-signature-256",
+            compute_sig(secret, pr_payload.as_bytes()).parse().unwrap(),
+        );
+
+        let start = std::time::Instant::now();
+        let (status, _json) = handle_webhook(State(state_arc), headers, Bytes::from(pr_payload))
+            .await
+            .expect("webhook accepted");
+        let elapsed = start.elapsed();
+
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "handle_webhook blocked on outbound GitHub status API for {elapsed:?}"
+        );
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while hits.load(Ordering::SeqCst) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "background status task did not complete"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 
     #[tokio::test]

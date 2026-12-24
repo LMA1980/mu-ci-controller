@@ -454,6 +454,8 @@ struct Inner {
     refreshing: std::sync::Mutex<HashSet<String>>,
     reconcile: Mutex<ReconcileState>,
     persist_lock: Mutex<()>,
+    remote_persist_seq: std::sync::atomic::AtomicU64,
+    remote_persist_lock: std::sync::Mutex<()>,
     storage: std::sync::RwLock<Option<Arc<dyn crate::storage_backend::ControllerStorage>>>,
 }
 
@@ -527,6 +529,8 @@ impl ConsoleState {
             refreshing: std::sync::Mutex::new(HashSet::new()),
             reconcile: Mutex::new(ReconcileState::default()),
             persist_lock: Mutex::new(()),
+            remote_persist_seq: std::sync::atomic::AtomicU64::new(0),
+            remote_persist_lock: std::sync::Mutex::new(()),
             storage: std::sync::RwLock::new(None),
         }))
     }
@@ -773,6 +777,10 @@ impl ConsoleState {
     }
 
     async fn persist(&self) {
+        self.persist_inner(false).await;
+    }
+
+    async fn persist_inner(&self, spawn_remote: bool) {
         let _guard = self.0.persist_lock.lock().await;
         let body = {
             let reg = self.0.registry.read().await;
@@ -781,8 +789,29 @@ impl ConsoleState {
                 Err(_) => return,
             }
         };
-        if let Ok(guard) = self.0.storage.read() {
-            if let Some(ref db) = *guard {
+        let storage_opt = self.0.storage.read().ok().and_then(|g| g.clone());
+        if let Some(db) = storage_opt {
+            let seq = self
+                .0
+                .remote_persist_seq
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if spawn_remote {
+                let inner = Arc::clone(&self.0);
+                let body_for_db = body.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _remote_guard = inner.remote_persist_lock.lock().ok();
+                    if inner
+                        .remote_persist_seq
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        != seq
+                    {
+                        return;
+                    }
+                    db.save_console_registry(&body_for_db);
+                });
+            } else {
+                let _remote_guard = self.0.remote_persist_lock.lock().ok();
                 db.save_console_registry(&body);
             }
         }
@@ -807,6 +836,29 @@ impl ConsoleState {
     /// Records repository metadata, branch lifecycle and pull-request state from an
     /// accepted (signature-verified, allow-listed) webhook. Never fails the webhook.
     pub async fn observe_webhook(&self, event: &str, payload: &Value, job_store: &JobStore) {
+        self.observe_webhook_inner(event, payload, job_store, false)
+            .await;
+    }
+
+    /// Variant of [`Self::observe_webhook`] that updates in-memory state and local cache
+    /// synchronously while deferring blocking remote storage RPC replication off the HTTP path.
+    pub async fn observe_webhook_deferred_remote_persist(
+        &self,
+        event: &str,
+        payload: &Value,
+        job_store: &JobStore,
+    ) {
+        self.observe_webhook_inner(event, payload, job_store, true)
+            .await;
+    }
+
+    async fn observe_webhook_inner(
+        &self,
+        event: &str,
+        payload: &Value,
+        job_store: &JobStore,
+        spawn_remote_persist: bool,
+    ) {
         self.attach_storage(Arc::clone(job_store.storage()));
         let Some(full) = payload
             .pointer("/repository/full_name")
@@ -879,7 +931,7 @@ impl ConsoleState {
                 if !should_unretire {
                     if changed {
                         drop(reg);
-                        self.persist().await;
+                        self.persist_inner(spawn_remote_persist).await;
                     }
                     return;
                 }
@@ -1074,7 +1126,7 @@ impl ConsoleState {
             self.emit_with_public_data(kind, ev_public, data, public_data);
         }
         if changed {
-            self.persist().await;
+            self.persist_inner(spawn_remote_persist).await;
         }
         if let Some(sha) = refresh {
             self.schedule_refresh(owner, repo, sha);
