@@ -1574,6 +1574,13 @@ pub async fn restart_job_handler(
     }
 }
 
+/// Optional JSON payload accepted by `POST /api/jobs/{id}/cancel`.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct CancelJobPayload {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 /// Cancels a queued or running CI job, dispatches worker cancellation frames,
 /// and releases any held slot or exclusive leases.
 ///
@@ -1583,18 +1590,12 @@ pub async fn cancel_job_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(job_id): Path<String>,
-    body: axum::body::Bytes,
+    payload: Result<axum::Json<CancelJobPayload>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     if let Some(denied) = check_policy_gate(&state, &headers, None, "ci:jobs.restart") {
         return denied;
     }
-    let raw_reason = if body.is_empty() {
-        None
-    } else {
-        serde_json::from_slice::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|v| v.get("reason").and_then(|r| r.as_str()).map(str::to_owned))
-    };
+    let raw_reason = payload.ok().and_then(|axum::Json(p)| p.reason);
     let reason: String = raw_reason
         .as_deref()
         .map(str::trim)
