@@ -47,6 +47,11 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/jobs/{id}/retry", post(resume_job_handler))
         .route("/jobs/{id}/restart", post(restart_job_handler))
         .route("/api/jobs/{id}/restart", post(restart_job_handler))
+        .route("/jobs/{id}/cancel", post(cancel_job_handler))
+        .route("/api/jobs/{id}/cancel", post(cancel_job_handler))
+        .route("/sandboxes", get(get_sandboxes))
+        .route("/api/sandboxes", get(get_sandboxes))
+        .route("/api/ci/sandboxes", get(get_sandboxes))
         .route(
             "/jobs/{id}/submodules/{submodule}/card.svg",
             get(get_job_submodule_card),
@@ -410,6 +415,9 @@ fn is_readonly_token_route_allowed(method: &Method, path: &str) -> bool {
             | "/api/cluster/nodes"
             | "/cluster/status"
             | "/api/cluster/status"
+            | "/sandboxes"
+            | "/api/sandboxes"
+            | "/api/ci/sandboxes"
             | "/queue"
             | "/api/queue"
             | "/api/ci/queue"
@@ -853,6 +861,160 @@ pub async fn get_cluster_nodes(
         }
     }
     json_response(StatusCode::OK, serde_json::to_value(nodes).unwrap())
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct SandboxProfileDto {
+    profile_name: String,
+    backend: String,
+    max_pids: u32,
+    max_slots: u32,
+    thread_budget: u32,
+    hardware_target: String,
+    allow_network: bool,
+    allowed_egress_hosts: Vec<String>,
+    required_memlock_kb: u64,
+    require_set_ai_thread: bool,
+    tools: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    read_paths: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    write_paths: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    exec_paths: Vec<String>,
+}
+
+/// Returns declarative sandbox profiles and effective grant constraints derived
+/// from registered tool adapters and online cluster node capabilities.
+pub async fn get_sandboxes(
+    extensions: axum::http::Extensions,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let verified_mtls = is_verified_mtls_peer(&state, &extensions);
+    if !verified_mtls {
+        if let Some(denied) = check_public_read_gate(&state, &headers, "ci:sandboxes.read") {
+            return denied;
+        }
+    }
+    let unredacted = verified_mtls || has_ci_unredacted_read(&state, &headers, None);
+    let nodes = state.cluster.list_nodes_view().await;
+    let online_nodes: Vec<_> = nodes.iter().filter(|n| n.is_online).collect();
+    let max_slots = online_nodes
+        .iter()
+        .map(|n| n.max_slots)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let thread_budget = std::env::var("CARGO_BUILD_JOBS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(1);
+
+    let mut arches = std::collections::BTreeSet::new();
+    for n in &online_nodes {
+        let arch = n.arch.trim();
+        if !arch.is_empty() {
+            arches.insert(arch.to_string());
+        }
+    }
+    let hardware_target = if arches.is_empty() {
+        "fleet".to_string()
+    } else {
+        arches.into_iter().collect::<Vec<_>>().join(" / ")
+    };
+
+    let backend = if cfg!(target_os = "linux") {
+        "KernelSandbox (Landlock+cgroupv2+seccomp)".to_string()
+    } else {
+        "KernelSandbox".to_string()
+    };
+
+    let registry = mu_ci_tools::ToolRegistry::with_builtin_adapters();
+    #[derive(Ord, PartialOrd, Eq, PartialEq)]
+    struct GroupKey {
+        allow_network: bool,
+        required_memlock_kb: u64,
+        egress: Vec<String>,
+    }
+    let mut groups: std::collections::BTreeMap<
+        GroupKey,
+        (Vec<String>, mu_ci_tools::SandboxProfileRequirement),
+    > = std::collections::BTreeMap::new();
+
+    for tool_name in registry.tool_names() {
+        let Ok(adapter) = registry.get(tool_name) else {
+            continue;
+        };
+        let inv = mu_ci_tools::ToolInvocation::new(tool_name, Vec::<String>::new());
+        let req = adapter.sandbox_profile(&inv);
+        let mut egress: Vec<String> = req
+            .allowed_egress_hosts
+            .iter()
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+            .collect();
+        egress.sort();
+        egress.dedup();
+        let key = GroupKey {
+            allow_network: req.allow_network,
+            required_memlock_kb: req.required_memlock_kb,
+            egress,
+        };
+        groups
+            .entry(key)
+            .or_insert_with(|| (Vec::new(), req))
+            .0
+            .push(tool_name.to_string());
+    }
+
+    let mut sandboxes = Vec::with_capacity(groups.len());
+    for (idx, (key, (mut tools, req))) in groups.into_iter().enumerate() {
+        tools.sort();
+        let profile_name = if !key.allow_network {
+            if key.required_memlock_kb > 0 {
+                format!("KernelSandbox::offline-{}k", key.required_memlock_kb)
+            } else {
+                "KernelSandbox::offline".to_string()
+            }
+        } else if key.egress.is_empty() {
+            format!("KernelSandbox::restricted-{}", idx + 1)
+        } else {
+            format!("KernelSandbox::egress-{}", idx + 1)
+        };
+        let (read_paths, write_paths, exec_paths) = if unredacted {
+            (req.readable_dirs, req.writable_dirs, req.exec_binaries)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+        sandboxes.push(SandboxProfileDto {
+            profile_name,
+            backend: backend.clone(),
+            max_pids: 256,
+            max_slots,
+            thread_budget,
+            hardware_target: hardware_target.clone(),
+            allow_network: key.allow_network,
+            allowed_egress_hosts: key.egress,
+            required_memlock_kb: key.required_memlock_kb,
+            require_set_ai_thread: false,
+            tools,
+            read_paths,
+            write_paths,
+            exec_paths,
+        });
+    }
+
+    json_response(
+        StatusCode::OK,
+        serde_json::json!({
+            "sandboxes": sandboxes,
+            "total_profiles": sandboxes.len(),
+            "online_nodes": online_nodes.len(),
+            "controller_max_pids": 256,
+        }),
+    )
 }
 
 pub async fn get_cluster_status(
@@ -1397,6 +1559,77 @@ pub async fn restart_job_handler(
         }
         Err(err) => {
             let status = if err.contains("currently running") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            json_response(
+                status,
+                serde_json::json!({
+                    "status": "error",
+                    "error": err
+                }),
+            )
+        }
+    }
+}
+
+/// Cancels a queued or running CI job, dispatches worker cancellation frames,
+/// and releases any held slot or exclusive leases.
+///
+/// Reuses the `ci:jobs.restart` policy because `mu-auth` does not define a
+/// separate `ci:jobs.cancel` policy identifier.
+pub async fn cancel_job_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(job_id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(denied) = check_policy_gate(&state, &headers, None, "ci:jobs.restart") {
+        return denied;
+    }
+    let raw_reason = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("reason").and_then(|r| r.as_str()).map(str::to_owned))
+    };
+    let reason: String = raw_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Cancelled by operator")
+        .chars()
+        .take(200)
+        .collect();
+
+    match state.job_store.cancel_job(&job_id, &reason).await {
+        Ok(record) => {
+            state
+                .cluster
+                .cancel_and_release_job_slots(&job_id, &reason)
+                .await;
+            let note = format!(
+                "{} [controller] Manual pipeline cancellation initiated: {}\n",
+                Utc::now().to_rfc3339(),
+                reason
+            );
+            crate::tunnel::append_note_to_job_log_bounded(&state, &record.log_file, &note).await;
+            state.broadcast_log(&job_id, &note);
+            state.job_store.notify_event();
+            json_response(
+                StatusCode::OK,
+                serde_json::json!({
+                    "status": "ok",
+                    "message": "Job cancelled successfully",
+                    "job_id": job_id,
+                    "reason": reason
+                }),
+            )
+        }
+        Err(err) => {
+            let status = if err.contains("already terminal") {
                 StatusCode::CONFLICT
             } else {
                 StatusCode::NOT_FOUND
@@ -3004,5 +3237,188 @@ mod tests {
             trusted_json["trains"][0]["stage_states"][1]["node_id"],
             "worker-beta.corp.internal"
         );
+    }
+
+    #[tokio::test]
+    async fn test_get_sandboxes_returns_builtin_profiles_with_redaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::config::Config {
+            workspace_dir: dir.path().to_path_buf(),
+            log_api_key: Some("admin-secret".to_string()),
+            readonly_api_token: Some("ro-secret".to_string()),
+            ..crate::config::Config::default()
+        };
+        let job_store = crate::job::JobStore::new(64, None);
+        let cluster = crate::cluster::ClusterRegistry::new();
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let (log_broadcaster, _) = tokio::sync::broadcast::channel(16);
+        let console = crate::console::ConsoleState::default();
+        let app = create_router(Arc::new(AppState {
+            config,
+            job_store,
+            cluster,
+            tx,
+            log_broadcaster,
+            console,
+        }));
+
+        // Anonymous/public read receives sandbox profiles without host filesystem paths.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sandboxes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let profiles = json["sandboxes"].as_array().expect("sandboxes array");
+        assert!(!profiles.is_empty());
+        assert_eq!(json["controller_max_pids"], 256);
+        for profile in profiles {
+            assert_eq!(profile["max_pids"], 256);
+            assert!(profile.get("read_paths").is_none());
+            assert!(!profile["tools"].as_array().unwrap().is_empty());
+        }
+
+        // Read-only service token is allowed on GET /api/ci/sandboxes.
+        let ro_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/ci/sandboxes")
+                    .header(header::AUTHORIZATION, "Bearer ro-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ro_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_cancel_job_enforces_auth_and_cancels_queued_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::config::Config {
+            workspace_dir: dir.path().to_path_buf(),
+            log_api_key: Some("admin-secret".to_string()),
+            readonly_api_token: Some("ro-secret".to_string()),
+            ..crate::config::Config::default()
+        };
+        let job_store = crate::job::JobStore::new(64, None);
+        let cluster = crate::cluster::ClusterRegistry::new();
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let (log_broadcaster, _) = tokio::sync::broadcast::channel(16);
+        let console = crate::console::ConsoleState::default();
+
+        let job = crate::job::Job {
+            id: "job-1792858126-cancel01".to_string(),
+            event_type: "push".to_string(),
+            repo_name: "LMA1980/sample".to_string(),
+            clone_url: "https://github.com/LMA1980/sample.git".to_string(),
+            commit_sha: "abc123def456".to_string(),
+            ref_name: "refs/heads/main".to_string(),
+            sender: "tester".to_string(),
+            pr_number: None,
+            queued_at: Utc::now(),
+        };
+        let enq = job_store.enqueue_job(job, dir.path().join("job.log")).await;
+        assert!(!enq.ignored);
+
+        let app = create_router(Arc::new(AppState {
+            config,
+            job_store: job_store.clone(),
+            cluster,
+            tx,
+            log_broadcaster,
+            console,
+        }));
+
+        // Unauthenticated cancel must fail closed (401).
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/jobs/job-1792858126-cancel01/cancel")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Read-only service token must be rejected (403).
+        let ro = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/jobs/job-1792858126-cancel01/cancel")
+                    .header(header::AUTHORIZATION, "Bearer ro-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ro.status(), StatusCode::FORBIDDEN);
+
+        // Admin cancel succeeds and transitions job to Skipped.
+        let ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/jobs/job-1792858126-cancel01/cancel")
+                    .header(header::AUTHORIZATION, "Bearer admin-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"reason":"Superseded manually"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let rec = job_store
+            .get_job("job-1792858126-cancel01")
+            .await
+            .expect("job exists");
+        assert!(matches!(
+            rec.status,
+            JobStatus::Skipped { ref reason } if reason == "Superseded manually"
+        ));
+
+        // Second cancel on terminal job returns 409 Conflict.
+        let conflict = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/jobs/job-1792858126-cancel01/cancel")
+                    .header(header::AUTHORIZATION, "Bearer admin-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+
+        // Unknown job returns 404 Not Found.
+        let missing = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/jobs/job-does-not-exist/cancel")
+                    .header(header::AUTHORIZATION, "Bearer admin-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     }
 }

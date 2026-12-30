@@ -45,9 +45,10 @@ const MAX_INVITE_TTL_SECS: u64 = 30 * 86_400;
 
 /// Strictly read-only inspection policies granted to the dedicated read-only service
 /// bearer token (`MU_CI_CONTROLLER_READONLY_TOKEN_FILE` / `MU_CI_READONLY_TOKEN_FILE`).
-pub const READONLY_SERVICE_POLICIES: [&str; 8] = [
+pub const READONLY_SERVICE_POLICIES: [&str; 9] = [
     "ci:queue.read",
     "ci:nodes.read",
+    "ci:sandboxes.read",
     "ci:ha.read",
     "ci:jobs.read",
     "ci:jobs.logs.read",
