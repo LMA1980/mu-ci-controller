@@ -2012,6 +2012,118 @@ impl JobStore {
         res
     }
 
+    /// Cancels a queued or running job by transitioning non-terminal stages and the
+    /// job record to `Skipped { reason }`, releasing in-flight tracking, and waking
+    /// queue waiters. Already terminal jobs return an error.
+    pub async fn cancel_job(&self, job_id: &str, reason: &str) -> Result<JobRecord, String> {
+        let trimmed = reason.trim();
+        let cancel_reason = if trimmed.is_empty() {
+            "Cancelled by operator"
+        } else {
+            trimmed
+        };
+        let exists_in_store = {
+            let store = self.inner.read().await;
+            store.iter().any(|r| r.job.id == job_id)
+        };
+        let db_fallback = if exists_in_store {
+            None
+        } else {
+            self.run_storage_op(|db| db.get_job(job_id))
+        };
+        if !exists_in_store && db_fallback.is_none() {
+            return Err(format!("Job '{}' not found", job_id));
+        }
+
+        let res = {
+            let mut store = self.inner.write().await;
+            let now = Utc::now();
+            let pos = store.iter().position(|r| r.job.id == job_id);
+            let record = if let Some(idx) = pos {
+                &mut store[idx]
+            } else if let Some(mut rec) = db_fallback {
+                if matches!(
+                    rec.status,
+                    JobStatus::Completed { .. }
+                        | JobStatus::Failed { .. }
+                        | JobStatus::Skipped { .. }
+                ) {
+                    return Err(format!(
+                        "Job '{}' is already terminal and cannot be cancelled",
+                        job_id
+                    ));
+                }
+                for stage in &mut rec.stages {
+                    if matches!(
+                        stage.status,
+                        StageStatus::Pending
+                            | StageStatus::Assigned { .. }
+                            | StageStatus::Running { .. }
+                    ) {
+                        stage.status = StageStatus::Skipped {
+                            reason: cancel_reason.to_string(),
+                        };
+                        stage.assigned_node = None;
+                    }
+                }
+                rec.status = JobStatus::Skipped {
+                    reason: cancel_reason.to_string(),
+                };
+                rec.updated_at = now;
+                store.push_back(rec.clone());
+                return {
+                    drop(store);
+                    self.release_in_flight_job(job_id);
+                    self.run_storage_op(|db| db.upsert_record(&rec));
+                    self.persist().await;
+                    self.notify.notify_waiters();
+                    self.notify_event();
+                    Ok(rec)
+                };
+            } else {
+                return Err(format!("Job '{}' not found", job_id));
+            };
+
+            if matches!(
+                record.status,
+                JobStatus::Completed { .. } | JobStatus::Failed { .. } | JobStatus::Skipped { .. }
+            ) {
+                return Err(format!(
+                    "Job '{}' is already terminal and cannot be cancelled",
+                    job_id
+                ));
+            }
+            for stage in &mut record.stages {
+                if matches!(
+                    stage.status,
+                    StageStatus::Pending
+                        | StageStatus::Assigned { .. }
+                        | StageStatus::Running { .. }
+                ) {
+                    stage.status = StageStatus::Skipped {
+                        reason: cancel_reason.to_string(),
+                    };
+                    stage.assigned_node = None;
+                }
+            }
+            record.status = JobStatus::Skipped {
+                reason: cancel_reason.to_string(),
+            };
+            record.updated_at = now;
+            Ok(record.clone())
+        };
+
+        if let Ok(ref record) = res {
+            self.release_in_flight_job(job_id);
+            self.run_storage_op(|db| db.upsert_record(record));
+            self.persist().await;
+            self.notify.notify_waiters();
+            self.notify_event();
+        }
+
+        res
+    }
+
     pub async fn update_stage_running(
         &self,
         job_id: &str,
